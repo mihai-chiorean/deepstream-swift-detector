@@ -39,16 +39,17 @@ struct ReconnectGateTests {
 
         let acquirer2 = Task {
             let t0 = monotonicMs()
-            await gate.acquire()
+            let result = await gate.acquire()
             let waited = monotonicMs() - t0
             await gate.release()
-            return waited
+            return (result, waited)
         }
 
         try? await Task.sleep(nanoseconds: 50_000_000)
         await gate.release()
 
-        let waited2 = await acquirer2.value
+        let (result2, waited2) = await acquirer2.value
+        #expect(result2 == .granted)
         #expect(waited2 >= 30, "Acquirer 2 should have waited ≥ 30 ms but waited \(waited2) ms")
     }
 
@@ -89,7 +90,7 @@ struct ReconnectGateTests {
     func reuseAfterRelease() async {
         let gate = freshGate()
         for _ in 0 ..< 5 {
-            await gate.acquire()
+            #expect(await gate.acquire() == .granted)
             await gate.release()
         }
         #expect(Bool(true))

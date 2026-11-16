@@ -57,7 +57,12 @@ public actor ReconnectGate {
     public static let shared = ReconnectGate()
 
     /// Tests create their own gates; production uses `shared`.
-    public init() {}
+    private let now: @Sendable () -> ContinuousClock.Instant
+
+    /// `now` is injectable so tests can pass a deadline without sleeping.
+    public init(now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+        self.now = now
+    }
 
     // MARK: State
 
@@ -65,6 +70,9 @@ public actor ReconnectGate {
         let id: UInt64
         let continuation: CheckedContinuation<ReconnectGateAcquisition, Never>
         let timer: Task<Void, Never>
+        /// Absolute expiry. `release()` checks it so a waiter whose timer task
+        /// has not run yet is still never granted.
+        let deadline: ContinuousClock.Instant
     }
 
     /// True while an owner holds the gate, including during a hand-off.
@@ -102,11 +110,12 @@ public actor ReconnectGate {
                     continuation.resume(returning: .cancelled)
                     return
                 }
+                let deadline = now() + timeout
                 let timer = Task { [weak self] in
                     do { try await Task.sleep(for: timeout) } catch { return }
                     await self?.expire(id)
                 }
-                waiters.append(Waiter(id: id, continuation: continuation, timer: timer))
+                waiters.append(Waiter(id: id, continuation: continuation, timer: timer, deadline: deadline))
             }
         } onCancel: {
             Task { await self.cancel(id) }
@@ -120,14 +129,20 @@ public actor ReconnectGate {
             logger.warning("ReconnectGate: release() called while not held; ignored")
             return
         }
-        guard !waiters.isEmpty else {
-            locked = false
+        // Grant the first waiter that has not expired; resolve expired ones as
+        // timed out (their timer may simply not have run yet).
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.timer.cancel()
+            if next.deadline <= now() {
+                next.continuation.resume(returning: .timedOut)
+                continue
+            }
+            // `locked` stays true: ownership moves directly to `next`.
+            next.continuation.resume(returning: .granted)
             return
         }
-        let next = waiters.removeFirst()
-        next.timer.cancel()
-        // `locked` stays true: ownership moves directly to `next`.
-        next.continuation.resume(returning: .granted)
+        locked = false
     }
 
     // MARK: Private helpers

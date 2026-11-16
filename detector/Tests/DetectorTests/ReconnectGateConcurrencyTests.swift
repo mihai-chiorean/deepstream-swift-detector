@@ -214,6 +214,45 @@ struct ReconnectGateConcurrencyTests {
         #expect(granted.withLock { $0 } == 25)
     }
 
+    @Test("release skips a waiter whose deadline passed before its timer ran", .timeLimit(.minutes(1)))
+    func releaseSkipsExpiredDeadline() async {
+        // Injected clock; the real timers (60 s) never fire during the test.
+        let clock = Locked<ContinuousClock.Instant>(.now)
+        let gate = ReconnectGate(now: { clock.withLock { $0 } })
+        #expect(await gate.acquire() == .granted)
+
+        let b = Task { await gate.acquire(timeout: .seconds(10)) }
+        await waitForWaiters(gate, 1)
+        let c = Task { await gate.acquire(timeout: .seconds(60)) }
+        await waitForWaiters(gate, 2)
+
+        // B's deadline passes; its timer task has not run.
+        clock.withLock { $0 = $0 + .seconds(11) }
+        await gate.release()
+
+        #expect(await b.value == .timedOut)
+        #expect(await c.value == .granted)
+        #expect(await gate.waiterCount == 0)
+
+        // C owns the gate; B's expiry did not free it.
+        #expect(await gate.acquire(timeout: .milliseconds(30)) == .timedOut)
+        await gate.release()
+        #expect(await gate.acquire(timeout: .milliseconds(30)) == .granted)
+    }
+
+    @Test("release frees the gate when every queued waiter has expired", .timeLimit(.minutes(1)))
+    func releaseWithOnlyExpiredWaiters() async {
+        let clock = Locked<ContinuousClock.Instant>(.now)
+        let gate = ReconnectGate(now: { clock.withLock { $0 } })
+        #expect(await gate.acquire() == .granted)
+        let b = Task { await gate.acquire(timeout: .seconds(10)) }
+        await waitForWaiters(gate, 1)
+        clock.withLock { $0 = $0 + .seconds(11) }
+        await gate.release()
+        #expect(await b.value == .timedOut)
+        #expect(await gate.acquire(timeout: .milliseconds(30)) == .granted)
+    }
+
     @Test("a waiter times out without any release", .timeLimit(.minutes(1)))
     func timeoutFiresWithoutRelease() async {
         let gate = ReconnectGate()
