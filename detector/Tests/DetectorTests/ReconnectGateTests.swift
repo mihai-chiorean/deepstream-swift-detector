@@ -38,19 +38,17 @@ struct ReconnectGateTests {
         await gate.acquire()
 
         let acquirer2 = Task {
-            let t0 = monotonicMs()
             let result = await gate.acquire()
-            let waited = monotonicMs() - t0
             await gate.release()
-            return (result, waited)
+            return result
         }
 
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        await gate.release()
+        // Acquirer 2 must queue behind the holder, not be granted.
+        while await gate.waiterCount == 0 { await Task.yield() }
+        #expect(await gate.waiterCount == 1)
 
-        let (result2, waited2) = await acquirer2.value
-        #expect(result2 == .granted)
-        #expect(waited2 >= 30, "Acquirer 2 should have waited ≥ 30 ms but waited \(waited2) ms")
+        await gate.release()
+        #expect(await acquirer2.value == .granted)
     }
 
     @Test("only one branch holds the lock at a time")
