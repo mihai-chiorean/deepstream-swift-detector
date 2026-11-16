@@ -1,0 +1,10 @@
+{
+  "//": "The detector consumes video only. The go2rtc relay's ?video query filter keeps the camera's audio RTP track (and its pad-added path in GStreamer rtspsrc) out of the pipeline; an audio track crashes rtspsrc at startup. The RTSP_URL environment variable, when set, replaces this list with a single stream named camera1.",
+  "streams": [
+    {
+      "name": "camera1",
+      "url": "rtsp://go2rtc:8554/camera?video",
+      "enabled": true
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+# github.com/eclipse/paho.mqtt.golang v1.5.1
+## explicit; go 1.24.0
+github.com/eclipse/paho.mqtt.golang
+github.com/eclipse/paho.mqtt.golang/packets
+# github.com/gorilla/websocket v1.5.3
+## explicit; go 1.12
+github.com/gorilla/websocket
+# github.com/mihai-chiorean/dwellfsm v0.11.0
+## explicit; go 1.26
+github.com/mihai-chiorean/dwellfsm
+github.com/mihai-chiorean/dwellfsm/cmd/dwellfsm/protocol
+github.com/mihai-chiorean/dwellfsm/internal/binstate
+github.com/mihai-chiorean/dwellfsm/internal/binstate/format
+github.com/mihai-chiorean/dwellfsm/sinks/ntfy
+# github.com/mihai-chiorean/edgelink v0.3.1
+## explicit; go 1.26
+github.com/mihai-chiorean/edgelink/eventfeed
+github.com/mihai-chiorean/edgelink/protocol
+# github.com/ncruces/go-sqlite3 v0.35.3
+## explicit; go 1.25.0
+github.com/ncruces/go-sqlite3
+github.com/ncruces/go-sqlite3/driver
+github.com/ncruces/go-sqlite3/internal/dotlk
+github.com/ncruces/go-sqlite3/internal/errutil
+github.com/ncruces/go-sqlite3/internal/sqlite3_wrap
+github.com/ncruces/go-sqlite3/internal/testenv
+github.com/ncruces/go-sqlite3/internal/util
+github.com/ncruces/go-sqlite3/vfs
+# github.com/ncruces/go-sqlite3-wasm/v3 v3.2.35304
+## explicit; go 1.25.0
+github.com/ncruces/go-sqlite3-wasm/v3
+# github.com/ncruces/julianday v1.0.0
+## explicit; go 1.17
+github.com/ncruces/julianday
+# go.yaml.in/yaml/v3 v3.0.5
+## explicit; go 1.16
+go.yaml.in/yaml/v3
+# golang.org/x/net v0.44.0
+## explicit; go 1.24.0
+golang.org/x/net/internal/socks
+golang.org/x/net/proxy
+# golang.org/x/sync v0.22.0
+## explicit; go 1.25.0
+golang.org/x/sync/semaphore
+# golang.org/x/sys v0.47.0
+## explicit; go 1.25.0
+golang.org/x/sys/unix
+golang.org/x/sys/windows

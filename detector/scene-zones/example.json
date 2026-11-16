@@ -1,0 +1,195 @@
+{
+  "schema": "swift-edge-vision.zone-spec/v1",
+  "revision": 1,
+  "version": 1,
+  "camera_id": "example-camera",
+  "frame_size": [
+    1920,
+    1080
+  ],
+  "calibration": {
+    "reference_captured_at": "2026-01-01T00:00:00Z",
+    "reference_image_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "tap_size": [
+      320,
+      180
+    ],
+    "min_confident_landmarks": 3,
+    "small_translation_max_px": 7,
+    "large_translation_px": 25,
+    "sustain_samples": 3,
+    "max_rotation_degrees": 0.35,
+    "max_scale_delta": 0.005,
+    "automatic_recovery": {
+      "enabled": false,
+      "min_confident_landmarks": 4,
+      "sustain_samples": 3,
+      "max_displacement_px": 80,
+      "max_rotation_degrees": 0.35,
+      "max_scale_delta": 0.05,
+      "max_residual_px": 7
+    }
+  },
+  "calibration_landmarks": [
+    {
+      "name": "landmark_a",
+      "px": [
+        480,
+        240
+      ],
+      "template_size": [
+        16,
+        16
+      ],
+      "template_anchor": [
+        8,
+        8
+      ],
+      "template_gray_b64": "KCgoKCgoKCjX19fX19fX1ygoKCgoKCgo19fX19fX19coKCgoKCgoKNfX19fX19fXKCgoKCgoKCjX19fX19fX1ygoKCgoKCgo19fX19fX19coKCgoKCgoKNfX19fX19fXKCgoKCgoKCjX19fX19fX1ygoKCgoKCgo19fX19fX19fX19fX19fX1ygoKCgoKCgo19fX19fX19coKCgoKCgoKNfX19fX19fXKCgoKCgoKCjX19fX19fX1ygoKCgoKCgo19fX19fX19coKCgoKCgoKNfX19fX19fXKCgoKCgoKCjX19fX19fX1ygoKCgoKCgo19fX19fX19coKCgoKCgoKA==",
+      "template_sha256": "c15784ffade79edab4685da026f5e36eff7773886648eb4b8311a5caf5b52e30",
+      "ncc_min": 0.55,
+      "search_radius_px": 84
+    },
+    {
+      "name": "landmark_b",
+      "px": [
+        1440,
+        240
+      ],
+      "template_size": [
+        16,
+        16
+      ],
+      "template_anchor": [
+        8,
+        8
+      ],
+      "template_gray_b64": "HiQrMjg/RkxTWmBnbnR7giQrMjg/RkxTWmBnbnR7gogrMjg/RkxTWmBnbnR7goiPMjg/RkxTWmBnbnR7goiPljg/RkxTWmBnbnR7goiPlpw/RkxTWmBnbnR7goiPlpyjRkxTWmBnbnR7goiPlpyjqkxTWmBnbnR7goiPlpyjqrBTWmBnbnR7goiPlpyjqrC3WmBnbnR7goiPlpyjqrC3vmBnbnR7goiPlpyjqrC3vsRnbnR7goiPlpyjqrC3vsTLbnR7goiPlpyjqrC3vsTL0nR7goiPlpyjqrC3vsTL0th7goiPlpyjqrC3vsTL0tjfgoiPlpyjqrC3vsTL0tjf5g==",
+      "template_sha256": "5cb2babeab727bb557a2a6ad728023c747464ab10a8d6dccc2148b7f49fdaf66",
+      "ncc_min": 0.55,
+      "search_radius_px": 84
+    },
+    {
+      "name": "landmark_c",
+      "px": [
+        480,
+        840
+      ],
+      "template_size": [
+        16,
+        16
+      ],
+      "template_anchor": [
+        8,
+        8
+      ],
+      "template_gray_b64": "IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMj3Nzc3CMjIyMjIyMjIyPc3Nzc3Nzc3CMjIyMjIyMj3Nzc3Nzc3NwjIyMjIyMj3Nzc3Nzc3Nzc3CMjIyMjI9zc3Nzc3Nzc3NwjIyMjIyPc3Nzc3Nzc3NzcIyMjIyMj3Nzc3Nzc3Nzc3CMjIyMjIyPc3Nzc3Nzc3CMjIyMjIyMj3Nzc3Nzc3NwjIyMjIyMjIyMj3Nzc3CMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIw==",
+      "template_sha256": "46aa92ed0999c74eedf3c9041e17572e05ba130351a9f1aa42e766fcdaccf5a6",
+      "ncc_min": 0.55,
+      "search_radius_px": 84
+    },
+    {
+      "name": "landmark_d",
+      "px": [
+        1440,
+        840
+      ],
+      "template_size": [
+        16,
+        16
+      ],
+      "template_anchor": [
+        8,
+        8
+      ],
+      "template_gray_b64": "MjIyMsjIyMgyMjIyyMjIyDIyMjLIyMjIMjIyMsjIyMgyMjIyyMjIyDIyMjLIyMjIMjIyMsjIyMgyMjIyyMjIyMjIyMgyMjIyyMjIyDIyMjLIyMjIMjIyMsjIyMgyMjIyyMjIyDIyMjLIyMjIMjIyMsjIyMgyMjIyyMjIyDIyMjIyMjIyyMjIyDIyMjLIyMjIMjIyMsjIyMgyMjIyyMjIyDIyMjLIyMjIMjIyMsjIyMgyMjIyyMjIyDIyMjLIyMjIyMjIyDIyMjLIyMjIMjIyMsjIyMgyMjIyyMjIyDIyMjLIyMjIMjIyMsjIyMgyMjIyyMjIyDIyMjLIyMjIMjIyMg==",
+      "template_sha256": "8655750dfb326555ee85f29ddf70e0061c2722a791de9059bcc23deb109b69f8",
+      "ncc_min": 0.55,
+      "search_radius_px": 84
+    }
+  ],
+  "zones": {
+    "motorcycle_zone": {
+      "polygon": [
+        [
+          860,
+          560
+        ],
+        [
+          1060,
+          560
+        ],
+        [
+          1060,
+          760
+        ],
+        [
+          860,
+          760
+        ]
+      ]
+    },
+    "motorcycle_buffer_zone": {
+      "polygon": [
+        [
+          820,
+          520
+        ],
+        [
+          1100,
+          520
+        ],
+        [
+          1100,
+          800
+        ],
+        [
+          820,
+          800
+        ]
+      ]
+    },
+    "driveway_zone": {
+      "polygon": [
+        [
+          600,
+          500
+        ],
+        [
+          1320,
+          500
+        ],
+        [
+          1500,
+          1000
+        ],
+        [
+          420,
+          1000
+        ]
+      ]
+    },
+    "curb_bin_zone": {
+      "polygon": [
+        [
+          1500,
+          620
+        ],
+        [
+          1700,
+          620
+        ],
+        [
+          1700,
+          800
+        ],
+        [
+          1500,
+          800
+        ]
+      ]
+    }
+  },
+  "author": "example",
+  "created": "2026-01-01T00:00:00Z"
+}

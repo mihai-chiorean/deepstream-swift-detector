@@ -1,0 +1,10 @@
+.build/
+.swiftpm/
+deploy/.env
+deploy/models/
+deploy/engine-cache/
+deploy/data/
+*.onnx
+*.engine
+*.etlt
+*.pt

@@ -1,0 +1,118 @@
+# swift-edge-vision on a Jetson Orin (JetPack 7.2.1, Docker Engine + CDI).
+#
+#   cp .env.example .env    # then edit RTSP_URL and NTFY_TOPIC
+#   docker compose build
+#   docker compose run --rm --no-deps detector /app/build-engine.sh   # once
+#   docker compose up -d
+#
+# Data flow:
+#   camera --RTSP--> go2rtc --RTSP--> detector --MQTT--> mosquitto --MQTT--> notifier --> ntfy
+#
+# Host directories (relative to this file unless overridden in .env):
+#   ${MODELS_DIR}        your ONNX model, mounted read-only at /models
+#   ${ENGINE_CACHE_DIR}  the TensorRT engine built on this device
+#   ${DATA_DIR}          shared state: scene/zones.json, notifier/, log/
+name: swift-edge-vision
+
+x-common: &common
+  restart: unless-stopped
+  networks: [edge]
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  # The only RTSP client of the camera. Everything else reads the relay.
+  go2rtc:
+    <<: *common
+    image: alexxit/go2rtc:1.9.14
+    environment:
+      # Expanded by go2rtc inside go2rtc.yaml. This is the only service that
+      # receives the camera URL.
+      RTSP_URL: ${RTSP_URL:?set RTSP_URL in .env (see .env.example)}
+    command: ["go2rtc", "-config", "/config/go2rtc.yaml"]
+    volumes:
+      - ./go2rtc/go2rtc.yaml:/config/go2rtc.yaml:ro
+    ports:
+      - "${PUBLISH_ADDR:-127.0.0.1}:1984:1984"   # web UI + API
+      - "${PUBLISH_ADDR:-127.0.0.1}:8554:8554"   # RTSP restream, for viewers
+    mem_limit: 512m
+
+  # Detections broker. Port 1883 is deliberately not published to the host.
+  mosquitto:
+    <<: *common
+    image: eclipse-mosquitto:2.0.22
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+    mem_limit: 128m
+
+  # Swift + DeepStream detector. NVIDIA userspace comes from the image; the
+  # host provides the driver and L4T multimedia libraries through CDI.
+  detector:
+    <<: *common
+    build:
+      context: ../detector
+      dockerfile: Dockerfile.jp721
+    image: swift-edge-vision/detector:local
+    devices:
+      - nvidia.com/gpu=all
+    depends_on: [go2rtc, mosquitto]
+    environment:
+      # The relay, not the camera. The `?video` matters: go2rtc otherwise
+      # also offers the audio track, and an audio track in the SDP crashes
+      # GStreamer's rtspsrc at pipeline startup.
+      RTSP_URL: rtsp://go2rtc:8554/camera?video
+      ONNX_PATH: /models/model.onnx
+      SCENE_ZONES_PATH: /data/scene/zones.json
+      DETECTIONS_MQTT: "1"
+      MQTT_BROKER_HOST: mosquitto
+      MQTT_BROKER_PORT: "1883"
+      MQTT_TOPIC_PREFIX: ${MQTT_TOPIC_PREFIX:-sev/camera}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${MODELS_DIR:-./models}:/models:ro
+      - ${ENGINE_CACHE_DIR:-./engine-cache}:/var/cache/detector
+      - ${DATA_DIR:-./data}:/data
+    ports:
+      - "${PUBLISH_ADDR:-127.0.0.1}:9090:9090"   # /healthz, /metrics, detections SSE
+    # 5 GiB of memory plus a 5 GiB swap ceiling (memswap_limit is memory +
+    # swap). oom_score_adj 300 makes the kernel MORE likely to pick this
+    # container under memory pressure: the detector is the biggest, restartable
+    # consumer, so it goes before host processes.
+    mem_limit: 5g
+    memswap_limit: 10g
+    oom_score_adj: 300
+
+  # Alert state machines. Reads detections from MQTT and pushes to ntfy.
+  notifier:
+    <<: *common
+    build:
+      context: ../notifier
+    image: swift-edge-vision/notifier:local
+    depends_on: [mosquitto]
+    environment:
+      DETECTIONS_TRANSPORT: mqtt
+      MQTT_BROKER_HOST: mosquitto
+      MQTT_BROKER_PORT: "1883"
+      MQTT_TOPIC_PREFIX: ${MQTT_TOPIC_PREFIX:-sev/camera}
+      # Unused while DETECTIONS_TRANSPORT=mqtt; the fallback transport.
+      SSE_URL: http://detector:9090/api/detections/stream
+      ZONES_PATH: /data/scene/zones.json
+      NTFY_BASE_URL: ${NTFY_URL:-https://ntfy.sh}
+      NTFY_TOPIC: ${NTFY_TOPIC:-}
+      EVENTS_LISTEN: 0.0.0.0:9093
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${DATA_DIR:-./data}:/data
+    ports:
+      - "${PUBLISH_ADDR:-127.0.0.1}:9093:9093"   # event feed, history, /metrics (no auth)
+    mem_limit: 512m
+
+networks:
+  edge: {}
+
+volumes:
+  mosquitto-data: {}

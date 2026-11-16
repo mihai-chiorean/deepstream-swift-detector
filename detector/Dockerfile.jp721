@@ -1,0 +1,176 @@
+# syntax=docker/dockerfile:1.7
+#
+# Detector image for JetPack 7.2.1 (L4T r39.2.1, CUDA 13.2) on Jetson Orin,
+# run by Docker + nvidia-container-toolkit CDI.
+#
+# Stock JetPack CSVs mount no DeepStream, so this image brings DeepStream 9.1,
+# TensorRT and the CUDA userspace itself, and builds natively on arm64 inside
+# the same DeepStream image, so glibc, GStreamer and DeepStream match by
+# construction.
+#
+# Build on an arm64 host, from detector/:
+#   docker buildx build -f Dockerfile.jp721 --platform linux/arm64 \
+#     -t swift-edge-vision/detector:<tag> .
+#
+# No model weights and no TensorRT engine are in the image. Mount your ONNX at
+# /models/model.onnx and build the engine on the device, inside this image,
+# once per TensorRT version: /app/build-engine.sh (see README.md). Without an
+# engine the entrypoint exits 78.
+
+ARG DS_IMAGE=nvcr.io/nvidia/deepstream:9.1-samples-multiarch@sha256:4f80b374e4a5086552825fe0f5bdd015c8cfd3dbe430cdde5ce9572e80e01583
+# Must equal the libnvinfer10 already in DS_IMAGE: headers and trtexec are
+# installed at exactly this version. The CUDA apt repo also carries TRT 11.x
+# and the Jetson r39.2 repo 10.16.2, so an unpinned install would mismatch.
+ARG TRT_VERSION=10.16.1.11-1+cuda13.2
+
+# ---------------------------------------------------------------------------
+FROM ${DS_IMAGE} AS build
+ARG TRT_VERSION
+ARG SWIFT_VERSION=6.2.3
+ARG SWIFT_TARBALL=swift-6.2.3-RELEASE-ubuntu24.04-aarch64.tar.gz
+ARG SWIFT_URL=https://download.swift.org/swift-6.2.3-release/ubuntu2404-aarch64/swift-6.2.3-RELEASE
+# Pinned twice: the swift.org "Swift 6.x Release Signing Key" (public key
+# vendored from https://www.swift.org/keys/all-keys.asc, fingerprint below)
+# verifies the detached signature, and the tarball SHA-256 (taken after a
+# good signature on 2026-10-18) catches a re-signed or swapped artifact.
+ARG SWIFT_SIGNING_KEY=52BB7E3DE28A71BE22EC05FFEF80A866B47A981F
+ARG SWIFT_SHA256=48dc99bcabc54feadd2942f4830be854ca2396e2db4ca4ec6b6c926a25c87d55
+ARG BUILD_JOBS=8
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        binutils ca-certificates curl git gnupg2 make g++ pkg-config tzdata unzip \
+        libc6-dev libcurl4-openssl-dev libedit2 libgcc-13-dev libncurses-dev \
+        libpython3-dev libsqlite3-0 libstdc++-13-dev libxml2-dev libz3-dev zlib1g-dev \
+        libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libglib2.0-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# The bbox parser includes nvdsinfer_custom_impl.h, which pulls NvInfer.h,
+# NvOnnxParser.h and cuda_runtime_api.h. The image ships none of them. Unpack
+# only the headers, at the exact versions of the libraries already installed,
+# instead of apt-installing the -dev packages: those drag in GB of static
+# libraries and would upgrade the held CUDA runtime packages in this stage.
+ARG CUDA_CUDART_VERSION=13.2.75-1
+ARG CUDA_CRT_VERSION=13.2.78-1
+RUN set -eu; \
+    test "$(dpkg-query -W -f='${Version}' libnvinfer10)" = "${TRT_VERSION}"; \
+    test "$(dpkg-query -W -f='${Version}' cuda-cudart-13-2)" = "${CUDA_CUDART_VERSION}"; \
+    apt-get update; mkdir -p /tmp/hdr-debs; cd /tmp/hdr-debs; \
+    apt-get download \
+        libnvinfer-headers-dev=${TRT_VERSION} \
+        libnvinfer-safe-headers-dev=${TRT_VERSION} \
+        libnvonnxparsers-dev=${TRT_VERSION} \
+        cuda-cudart-dev-13-2=${CUDA_CUDART_VERSION} \
+        cuda-crt-13-2=${CUDA_CRT_VERSION}; \
+    for deb in ./*.deb; do dpkg-deb -x "$deb" /; done; \
+    test -f /usr/include/aarch64-linux-gnu/NvOnnxParser.h; \
+    test -f /usr/local/cuda-13.2/include/cuda_runtime_api.h; \
+    test -f /usr/local/cuda-13.2/include/crt/host_defines.h; \
+    cd /; rm -rf /tmp/hdr-debs /var/lib/apt/lists/*
+
+COPY docker/jp721/swift-6.x-release-signing-key.asc /tmp/swift-key.asc
+RUN set -eu; \
+    mkdir -p /tmp/swift-dl /opt/swift; cd /tmp/swift-dl; \
+    curl -fsSL -o "$SWIFT_TARBALL" "$SWIFT_URL/$SWIFT_TARBALL"; \
+    curl -fsSL -o "$SWIFT_TARBALL.sig" "$SWIFT_URL/$SWIFT_TARBALL.sig"; \
+    export GNUPGHOME="$(mktemp -d)"; \
+    gpg --batch --quiet --import /tmp/swift-key.asc; \
+    gpg --batch --status-fd 1 --verify "$SWIFT_TARBALL.sig" "$SWIFT_TARBALL" > status.txt; \
+    grep -q "^\[GNUPG:\] VALIDSIG $SWIFT_SIGNING_KEY " status.txt; \
+    echo "$SWIFT_SHA256  $SWIFT_TARBALL" | sha256sum -c -; \
+    tar -xzf "$SWIFT_TARBALL" -C /opt/swift --strip-components=1; \
+    cd /; rm -rf /tmp/swift-dl /tmp/swift-key.asc "$GNUPGHOME"; \
+    /opt/swift/usr/bin/swift --version
+ENV PATH=/opt/swift/usr/bin:${PATH}
+
+WORKDIR /src
+# Dependencies first so source edits reuse the resolved checkout layer.
+COPY Package.swift Package.resolved ./
+RUN swift package resolve --force-resolved-versions
+
+COPY Sources ./Sources
+COPY Tests ./Tests
+
+# GStreamer, GLib and DeepStream include and library paths.
+# Link with the toolchain's lld: CGStreamer's
+# sev_motion_diff.c calls @_cdecl entry points that only the Detector target
+# defines. lld does not report undefined references from sections that
+# --gc-sections discards, so DetectorReplay links; gold rejects them.
+# --allow-shlib-undefined in Package.swift stays harmless: the DeepStream
+# libraries are present here, so the link resolves them for real.
+ENV DS_ROOT=/opt/nvidia/deepstream/deepstream
+RUN set -eu; \
+    for product in Detector DetectorReplay; do \
+        swift build -c release --static-swift-stdlib -j "$BUILD_JOBS" \
+            --product "$product" \
+            -Xswiftc -use-ld=lld \
+            -Xcc -I/usr/include/gstreamer-1.0 \
+            -Xcc -I/usr/include/glib-2.0 \
+            -Xcc -I/usr/lib/aarch64-linux-gnu/glib-2.0/include \
+            -Xcc -I"$DS_ROOT/sources/includes" \
+            -Xlinker -L"$DS_ROOT/lib"; \
+    done; \
+    mkdir -p /out; \
+    cp .build/release/Detector .build/release/DetectorReplay /out/
+
+RUN make -C Sources/CNvdsParser \
+        DEEPSTREAM_INCLUDES="$DS_ROOT/sources/includes" CUDA_VER=13.2 \
+    && cp Sources/CNvdsParser/libnvdsparsebbox_yolo26.so /out/
+
+# ---------------------------------------------------------------------------
+FROM ${DS_IMAGE} AS runtime
+ARG TRT_VERSION
+ARG DETECTOR_IMAGE_REF=unknown
+
+# trtexec (/usr/src/tensorrt/bin/trtexec) at the image's own TensorRT version:
+# the engine must be built on the device with the TensorRT that loads it.
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libnvinfer-bin=${TRT_VERSION} \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -s /usr/src/tensorrt/bin/trtexec /usr/local/bin/trtexec \
+    && test "$(dpkg-query -W -f='${Version}' libnvinfer10)" = "${TRT_VERSION}"
+
+WORKDIR /app
+COPY --from=build /out/Detector /out/DetectorReplay /app/
+COPY --from=build /out/libnvdsparsebbox_yolo26.so /app/lib/libnvdsparsebbox_yolo26.so
+COPY labels.txt streams.json nvinfer_config.txt tracker_config.yml tracker_config_nvsort.yml /app/
+COPY scene-zones/example.json /app/scene-zones/example.json
+COPY --chmod=0755 docker/jp721/detector-entrypoint.sh /app/detector-entrypoint.sh
+COPY --chmod=0755 docker/jp721/build-engine.sh /app/build-engine.sh
+
+# nvinfer_config.txt names the engine at /app/model.engine. That is only a
+# link into the host-backed engine cache, so the engine lives outside the
+# image. The ONNX model is mounted at /models/model.onnx.
+RUN ln -s /var/cache/detector/model_fp16.engine /app/model.engine \
+    && mkdir -p /var/cache/detector /data /models
+
+ENV DETECTOR_IMAGE_REF=${DETECTOR_IMAGE_REF}
+# Replace with your own zone spec (same schema, your camera's geometry).
+ENV SCENE_ZONES_PATH=/app/scene-zones/example.json
+# DeepStream latency metadata read by the C shim.
+ENV NVDS_ENABLE_LATENCY_MEASUREMENT=1
+ENV NVDS_ENABLE_COMPONENT_LATENCY_MEASUREMENT=1
+# Runtime defaults (see README.md). Override in the container environment or
+# in /data/detector/detector.env, no rebuild needed.
+ENV TRACKER_VARIANT=nvdcf
+ENV SHM_RING_ENABLED=0
+ENV MOTION_DIFF_ENABLED=1
+ENV SCENE_VALIDITY_INTERVAL_SECONDS=300
+ENV MOTION_DIFF_WATCHDOG_TIMEOUT_SECONDS=30
+ENV MOTION_LUMA_THRESHOLD=25
+ENV MOTION_MIN_BLOB_AREA=5000
+ENV MOTION_MAX_EVENTS_PER_SECOND=1
+EXPOSE 9090
+
+LABEL org.opencontainers.image.title="swift-edge-vision detector (JetPack 7.2.1, DeepStream 9.1)" \
+      org.opencontainers.image.source="https://github.com/mihai-chiorean/swift-edge-vision" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      sev.detector.tensorrt="${TRT_VERSION}" \
+      sev.detector.deepstream="9.1" \
+      sev.detector.cuda="13.2"
+
+# Replace the DeepStream banner entrypoint so `docker compose run detector
+# /app/build-engine.sh` runs the given command directly.
+ENTRYPOINT []
+CMD ["/app/detector-entrypoint.sh"]

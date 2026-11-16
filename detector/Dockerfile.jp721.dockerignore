@@ -1,0 +1,17 @@
+# Build context for Dockerfile.jp721 (BuildKit reads <Dockerfile>.dockerignore).
+# Allow-list: sources and configs. Never ship model weights, engines, host
+# build products or secrets.
+*
+!Package.swift
+!Package.resolved
+!Sources/
+!Tests/
+!docker/jp721/
+!labels.txt
+!streams.json
+!nvinfer_config.txt
+!tracker_config.yml
+!tracker_config_nvsort.yml
+!scene-zones/example.json
+Sources/CNvdsParser/*.o
+Sources/CNvdsParser/*.so

@@ -1,0 +1,90 @@
+[property]
+gpu-id=0
+
+# YOLO26-style (Ultralytics) end-to-end detector. Bring your own ONNX: see
+# README.md. The class count, label order (labels.txt) and input size below
+# must match your model.
+# Example label set (labels.txt): 0=covered_motorcycle, 1=uncovered_motorcycle,
+#   2=garbage_bin, 3=person, 4=bicycle, 5=car, 6=fire_hydrant, 7=truck, 8=bus,
+#   9=dog, 10=cat.
+# Output tensor: [1, 300, 6] — 300 detection slots, each [x1, y1, x2, y2, confidence, class_id].
+# NMS-free: the one-to-one head makes clustering / NMS unnecessary.
+
+# Preprocessing: divide by 255.
+net-scale-factor=0.0039215697906911373
+
+# Engine is built on the device by /app/build-engine.sh from /models/model.onnx.
+# /app/model.engine is a link into the engine cache (/var/cache/detector).
+# nvinfer loads the pre-built plan as-is.
+model-engine-file=/app/model.engine
+labelfile-path=/app/labels.txt
+
+# Match the engine build (your ONNX's input size). 1280×1280 roughly doubles the pixel
+# height of small objects versus 640 at ~4× the latency (~40-60 ms vs ~10-15 ms on an
+# Orin Nano); use 640 if your model was exported at 640.
+batch-size=1
+infer-dims=3;1280;1280
+model-color-format=0          ; RGB (YOLO26 was exported expecting RGB input)
+
+# FP16.
+network-mode=2
+
+num-detected-classes=11
+gie-unique-id=1
+process-mode=1                ; primary (full-frame inference)
+network-type=0                ; object detector
+
+# YOLO26 is NMS-free end-to-end: output is already final detections.
+# cluster-mode=4 = "no clustering" — emit raw detections as returned by the parser.
+cluster-mode=4
+
+# Letterbox with centered padding to match how the engine was trained.
+maintain-aspect-ratio=1
+symmetric-padding=1
+
+# Every frame (interval=0 means no skip).
+interval=0
+
+# Custom output parser — reads our [1, 300, 6] tensor.
+# See Sources/CNvdsParser/nvdsparsebbox_yolo26.cpp
+custom-lib-path=/app/lib/libnvdsparsebbox_yolo26.so
+parse-bbox-func-name=NvDsInferParseYolo26
+
+# Pre-built engine only; nvinfer should not attempt to rebuild.
+force-implicit-batch-dim=0
+
+
+[class-attrs-all]
+pre-cluster-threshold=0.45
+# post-cluster kept at default since cluster-mode=4 is no-op; our parser does the confidence filter.
+topk=300
+
+# Per-class override for class 5 (car).
+# YOLO26n confidence on parked / low-contrast cars oscillates around 0.45, causing track
+# flicker (6 consecutive track IDs in 30 s at one parked-car pixel, verified via the detections stream).
+# NvDCF shadow-mode output is not reported downstream, so raising the tracker's shadow age
+# can't fix the visible blink — only a lower detection floor on the car class does.
+# Other classes keep 0.45 to avoid false positives elsewhere.
+[class-attrs-5]
+pre-cluster-threshold=0.30
+
+# Per-class override for class 0 (covered_motorcycle). A tarp-covered motorcycle reads as a
+# dark blob with weak silhouette cues — confidence oscillates 0.40–0.50, so a 0.45
+# floor drops it out of the stream half the time and produces ABSENT events while
+# the bike is visibly in the zone. The FSM's IoZ + EMA predicate already smooths
+# noise, so a lower detection floor is safe (false positives outside the
+# motorcycle_zone wouldn't trigger PRESENT anyway).
+#
+# lowered from 0.30 → 0.10. Tensor probe confirmed class 0 has real signal at
+# this floor; keeping 0.10 for 24h observation before deciding whether to raise to 0.20.
+# Class 1 (uncovered_motorcycle) has P=0.97/R=0.95 — keeping at global 0.45 floor.
+[class-attrs-0]
+pre-cluster-threshold=0.10
+
+# Per-class override for class 3 (person). A person bent over / crouching at the
+# motorcycle detects at 0.25-0.45 (canonical-pose bias in the training data); the
+# 0.45 floor drops those frames before the tracker can bridge them, killing the
+# track mid-pose and resetting the PERSON_AT_BIKE dwell. NvDCF + shadow tracking
+# filters the added low-conf noise; dwellfsm EMA smooths the rest.
+[class-attrs-3]
+pre-cluster-threshold=0.25

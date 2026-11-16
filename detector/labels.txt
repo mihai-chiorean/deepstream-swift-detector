@@ -1,0 +1,11 @@
+covered_motorcycle
+uncovered_motorcycle
+garbage_bin
+person
+bicycle
+car
+fire_hydrant
+truck
+bus
+dog
+cat
