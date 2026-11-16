@@ -57,7 +57,7 @@ final class DetectionStream: @unchecked Sendable {
     private let trackerShadowState = Mutex(TrackerShadowObserverRuntimeState())
     private let logger = Logger(label: "TrackerShadowObserver")
 
-    /// Inference-branch watchdog, set once by `runWithReconnect()`.
+    /// Inference-branch watchdog, set once by `start()`.
     var watchdog: FrameLoopWatchdog?
 
     init(
@@ -182,8 +182,7 @@ private func trackerTransitionDescription(_ transition: TrackerShadowTransition)
 // MARK: - MotionStream
 
 /// Bridges the C appsink callbacks to the motion and luma AsyncStreams.
-/// Same lifetime and Sendable reasoning as `DetectionStream`, except for
-/// `eventCount` below.
+/// Same lifetime and Sendable reasoning as `DetectionStream`.
 final class MotionStream: @unchecked Sendable {
 
     private let continuation: AsyncStream<MotionEvent>.Continuation
@@ -195,13 +194,11 @@ final class MotionStream: @unchecked Sendable {
     let sceneLumaStream: AsyncStream<SceneLumaFrame>
     /// Independent sparse samples for the observer-only image-quality monitor.
     let imageQualityLumaStream: AsyncStream<SceneLumaFrame>
-    /// Log-throttling counter. It is a plain, unsynchronized var mutated by
-    /// `ingest` on the GStreamer streaming thread; `nonisolated(unsafe)` turns
-    /// off the compiler check, it does not make the access race-free.
-    private nonisolated(unsafe) var eventCount: UInt64 = 0
+    /// Log-throttling counter, incremented by `ingest` on the streaming thread.
+    private let eventCount = Atomic<UInt64>(0)
     private let logger = Logger(label: "MotionStream")
 
-    /// Motion-branch watchdog, set once by `runWithReconnect()`. Ticked per
+    /// Motion-branch watchdog, set once by `start()`. Ticked per
     /// appsink frame, not per motion event.
     var watchdog: FrameLoopWatchdog?
 
@@ -225,8 +222,7 @@ final class MotionStream: @unchecked Sendable {
 
     /// Called when the C motion gate emits a motion event.
     func ingest(_ event: MotionEvent) {
-        let n = eventCount &+ 1
-        eventCount = n
+        let n = eventCount.wrappingAdd(1, ordering: .relaxed).newValue
         // Log the first 5 events, then every 60th.
         if n <= 5 || n % 60 == 0 {
             logger.info("MotionEvent", metadata: [
@@ -647,7 +643,7 @@ actor UnifiedPipelineReader {
     /// Non-nil when SHM_RING_ENABLED=1; survives reconnect cycles.
     var shmWriter: ShmRingWriter?
 
-    private let reconnectDebounce = ReconnectDebounce(label: "unified-pipeline")
+    private var reconnectDebounce = ReconnectDebounce()
     private var settleState: RTSPSettleState = .idle
     private var reconnectBackoffSeconds: UInt64 = 2
     private let maxReconnectBackoffSeconds: UInt64 = 30
@@ -670,28 +666,17 @@ actor UnifiedPipelineReader {
 
     // MARK: Reconnect loop
 
-    /// Starts the pipeline and its reconnect loop. The returned streams survive
-    /// reconnect cycles.
-    func runWithReconnect(
-        fpsGauge: GaugeMetric,
-        reconnectsCounter: CounterMetric,
-        onCycleStart: @escaping @Sendable () -> Void,
-        onTeardown: (@Sendable () async -> Void)? = nil
-    ) async throws -> (
-        detections: AsyncStream<DetectionFrame>,
-        motion: AsyncStream<MotionEvent>,
-        sceneLuma: AsyncStream<SceneLumaFrame>,
-        imageQualityLuma: AsyncStream<SceneLumaFrame>
-    ) {
+    /// The long-lived output streams. They survive reconnect cycles.
+    struct Streams {
+        let detections: AsyncStream<DetectionFrame>
+        let motion: AsyncStream<MotionEvent>
+        let sceneLuma: AsyncStream<SceneLumaFrame>
+        let imageQualityLuma: AsyncStream<SceneLumaFrame>
+    }
 
-        if !gstInited {
-            setupPluginEnvironment()
-            gst_init(nil, nil)
-            scanPluginPaths()
-            gst_update_registry()
-            gstInited = true
-        }
-
+    /// Creates (or returns the existing) streams without starting the pipeline,
+    /// so consumers and the `onTeardown` hook exist before the bus loop does.
+    func makeStreams() -> Streams {
         let ds: DetectionStream
         if let existing = detectionStream {
             ds = existing
@@ -712,6 +697,35 @@ actor UnifiedPipelineReader {
             let fresh = MotionStream()
             self.motionStream = fresh
             ms = fresh
+        }
+        return Streams(
+            detections: ds.stream,
+            motion: ms.stream,
+            sceneLuma: ms.sceneLumaStream,
+            imageQualityLuma: ms.imageQualityLumaStream
+        )
+    }
+
+    /// Starts the pipeline and its reconnect loop. `onTeardown` is set before
+    /// the loop exists. Calls `makeStreams()` if the caller has not.
+    func start(
+        fpsGauge: GaugeMetric,
+        reconnectsCounter: CounterMetric,
+        onCycleStart: @escaping @Sendable () -> Void,
+        onTeardown: (@Sendable () async -> Void)? = nil
+    ) throws {
+
+        if !gstInited {
+            setupPluginEnvironment()
+            gst_init(nil, nil)
+            scanPluginPaths()
+            gst_update_registry()
+            gstInited = true
+        }
+
+        _ = makeStreams()
+        guard let ds = detectionStream, let ms = motionStream else {
+            preconditionFailure("makeStreams() must populate both streams")
         }
 
         if ds.watchdog == nil {
@@ -866,7 +880,6 @@ actor UnifiedPipelineReader {
             }
         }
 
-        return (ds.stream, ms.stream, ms.sceneLumaStream, ms.imageQualityLumaStream)
     }
 
     private func clearSettleState() {
@@ -895,7 +908,15 @@ actor UnifiedPipelineReader {
             await teardown()
         }
 
-        await self.reconnectDebounce.waitForDebounce()
+        let debounceDelay = reconnectDebounce.remainingDelay(now: reconnectGateNow())
+        if debounceDelay > .zero {
+            logger.info("Reconnect debounce: sleeping to enforce floor", metadata: [
+                "stream": "\(stream.name)",
+                "floorSeconds": "\(Constants.reconnectDebounceSeconds)",
+                "remainingMs": "\(debounceDelay.components.seconds * 1_000 + debounceDelay.components.attoseconds / 1_000_000_000_000_000)",
+            ])
+            try? await Task.sleep(for: debounceDelay)
+        }
         guard !Task.isCancelled else {
             settleState = .idle
             return
@@ -910,9 +931,24 @@ actor UnifiedPipelineReader {
             return
         }
 
-        // With one pipeline per process the gate is uncontended.
-        await ReconnectGate.shared.acquire()
-        self.reconnectDebounce.markReconnect()
+        // With one pipeline per process the gate is uncontended. Only `.granted`
+        // owns it, so a timed-out acquire retries instead of rebuilding.
+        var granted = false
+        while !granted {
+            switch await ReconnectGate.shared.acquire() {
+            case .granted:
+                granted = true
+            case .timedOut:
+                self.logger.warning("Rebuild lock wait timed out — retrying, not rebuilding", metadata: [
+                    "stream": "\(self.stream.name)",
+                    "timeoutSeconds": "\(Constants.reconnectLockTimeoutSeconds)",
+                ])
+            case .cancelled:
+                settleState = .idle
+                return
+            }
+        }
+        reconnectDebounce.markReconnect(now: reconnectGateNow())
         self.logger.info("Rebuild lock acquired", metadata: ["stream": "\(self.stream.name)"])
 
         do {
@@ -1338,20 +1374,22 @@ struct GStreamerReader: Sendable {
         sev_scene_luma_request_sample()
     }
 
-    /// The returned streams survive reconnect cycles. `onTeardown` runs after
-    /// each reconnect teardown, before the backoff and rebuild.
-    func startWithReconnect(
+    /// Creates the long-lived streams without starting the pipeline. They
+    /// survive reconnect cycles.
+    func makeStreams() async -> UnifiedPipelineReader.Streams {
+        await reader.makeStreams()
+    }
+
+    /// Starts the pipeline. Call after `makeStreams()` and after whatever
+    /// `onTeardown` needs exists; it runs after each reconnect teardown,
+    /// before the backoff and rebuild.
+    func start(
         fpsGauge: GaugeMetric,
         reconnectsCounter: CounterMetric,
         onCycleStart: @escaping @Sendable () -> Void,
         onTeardown: (@Sendable () async -> Void)? = nil
-    ) async throws -> (
-        detections: AsyncStream<DetectionFrame>,
-        motion: AsyncStream<MotionEvent>,
-        sceneLuma: AsyncStream<SceneLumaFrame>,
-        imageQualityLuma: AsyncStream<SceneLumaFrame>
-    ) {
-        try await reader.runWithReconnect(
+    ) async throws {
+        try await reader.start(
             fpsGauge: fpsGauge,
             reconnectsCounter: reconnectsCounter,
             onCycleStart: onCycleStart,

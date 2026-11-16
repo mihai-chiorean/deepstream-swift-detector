@@ -111,7 +111,7 @@ actor DetectionBroadcaster {
         )
         clients[id] = continuation
 
-        logger.info("Detection WebSocket client subscribed", metadata: [
+        logger.info("Detection SSE client subscribed", metadata: [
             "clientID": "\(id.value)",
             "total": "\(clients.count)",
         ])
@@ -123,7 +123,7 @@ actor DetectionBroadcaster {
         clients[id]?.finish()
         clients.removeValue(forKey: id)
 
-        logger.info("Detection WebSocket client unsubscribed", metadata: [
+        logger.info("Detection SSE client unsubscribed", metadata: [
             "clientID": "\(id.value)",
             "remaining": "\(clients.count)",
         ])

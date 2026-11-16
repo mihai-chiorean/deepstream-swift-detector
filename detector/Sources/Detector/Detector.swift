@@ -409,14 +409,24 @@ private func runStreamDetectionLoop(
         await auditLog.open()
         await auditLog.startHeartbeat()
 
-        // The engine needs the motion stream, which exists only once the
-        // pipeline has started, so the teardown hook is filled in afterwards.
-        // The reader's bus loop is already running by then, and nothing orders
-        // its first teardown against the assignment below. A teardown that
-        // runs first skips clearTrackState(); the engine has not started
-        // run() at that point and holds no track state.
-        let teardownCallback = Mutex<(@Sendable () async -> Void)?>(nil)
-        let (detectionStream, motionStream, sceneLumaStream, imageQualityLumaStream) = try await reader.startWithReconnect(
+        // Streams and engine first, then the pipeline: the teardown hook must
+        // exist before the reader's bus loop can run its first teardown.
+        let streams = await reader.makeStreams()
+        let triggerEngine = TriggerEngine(
+            detections: triggerDetections,
+            motion: streams.motion,
+            auditLog: auditLog,
+            shmCaptureStart: shmCaptureStart,
+            shmCaptureFinalize: shmCaptureFinalize,
+            sceneZonesStore: sceneZonesStore,
+            sceneValiditySnapshot: { await sceneValidityChecker.snapshot() },
+            globalChangeGuard: globalChangeGuard
+        )
+        let detectionStream = streams.detections
+        let sceneLumaStream = streams.sceneLuma
+        let imageQualityLumaStream = streams.imageQualityLuma
+
+        try await reader.start(
             fpsGauge: fps,
             reconnectsCounter: reconnects,
             onCycleStart: {
@@ -425,24 +435,8 @@ private func runStreamDetectionLoop(
                     w.windowStart = ContinuousClock.now
                 }
             },
-            onTeardown: {
-                let fn = teardownCallback.withLock { $0 }
-                if let fn { await fn() }
-            }
+            onTeardown: { await triggerEngine.clearTrackState() }
         )
-
-        let triggerEngine = TriggerEngine(
-            detections: triggerDetections,
-            motion: motionStream,
-            auditLog: auditLog,
-            shmCaptureStart: shmCaptureStart,
-            shmCaptureFinalize: shmCaptureFinalize,
-            sceneZonesStore: sceneZonesStore,
-            sceneValiditySnapshot: { await sceneValidityChecker.snapshot() },
-            globalChangeGuard: globalChangeGuard
-        )
-
-        teardownCallback.withLock { $0 = { await triggerEngine.clearTrackState() } }
 
         let triggerRunTask = Task { await triggerEngine.run() }
         await sceneValidityChecker.configureRapidRechecks {

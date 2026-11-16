@@ -1,5 +1,5 @@
-// ReconnectDebounce (minimum spacing between rebuilds) and ReconnectGate
-// (one pipeline rebuild at a time, FIFO).
+// ReconnectGate: one pipeline rebuild at a time, FIFO. Debounce math and the
+// gate's timeout and cancellation are in ReconnectGateConcurrencyTests.swift.
 
 import Testing
 import DetectorCore
@@ -14,67 +14,6 @@ private func monotonicMs() -> UInt64 {
     var ts = timespec()
     clock_gettime(CLOCK_MONOTONIC, &ts)
     return UInt64(ts.tv_sec) * 1_000 + UInt64(ts.tv_nsec) / 1_000_000
-}
-
-@Suite("ReconnectDebounce")
-struct ReconnectDebounceTests {
-
-    @Test("no wait on first call — no prior reconnect recorded")
-    func noWaitOnFirstCall() async {
-        let debounce = ReconnectDebounce(label: "test-first")
-        let before = monotonicMs()
-        await debounce.waitForDebounce(floorSeconds: 5)
-        let elapsed = monotonicMs() - before
-        #expect(elapsed < 100, "Expected < 100 ms but got \(elapsed) ms")
-    }
-
-    @Test("no wait when floor is 0 s (even immediately after markReconnect)")
-    func noWaitWithZeroFloor() async {
-        let debounce = ReconnectDebounce(label: "test-zero-floor")
-        debounce.markReconnect()
-        let before = monotonicMs()
-        await debounce.waitForDebounce(floorSeconds: 0)
-        let elapsed = monotonicMs() - before
-        #expect(elapsed < 100, "Expected < 100 ms but got \(elapsed) ms")
-    }
-
-    @Test("no wait when floor has already elapsed")
-    func noWaitAfterFloorElapsed() async {
-        let debounce = ReconnectDebounce(label: "test-elapsed")
-        debounce.markReconnect()
-
-        try? await Task.sleep(nanoseconds: 250_000_000)
-
-        let before = monotonicMs()
-        await debounce.waitForDebounce(floorSeconds: 0)
-        let elapsed = monotonicMs() - before
-        #expect(elapsed < 100, "Expected immediate return but took \(elapsed) ms")
-    }
-
-    @Test("sleeps to enforce floor when called immediately after markReconnect")
-    func sleepsToEnforceFloor() async {
-        let debounce = ReconnectDebounce(label: "test-sleep")
-        debounce.markReconnect()
-        let before = monotonicMs()
-        await debounce.waitForDebounce(floorSeconds: 1)
-        let elapsed = monotonicMs() - before
-        #expect(elapsed >= 900, "Expected ≥ 900 ms sleep but got \(elapsed) ms")
-        #expect(elapsed < 3_000, "Expected < 3000 ms but got \(elapsed) ms")
-    }
-
-    @Test("second call returns immediately once floor has elapsed from first mark")
-    func subsequentCallFastAfterFloor() async {
-        let debounce = ReconnectDebounce(label: "test-subsequent")
-        debounce.markReconnect()
-
-        await debounce.waitForDebounce(floorSeconds: 0)
-        debounce.markReconnect()
-
-        let before = monotonicMs()
-        await debounce.waitForDebounce(floorSeconds: 0)
-        let elapsed = monotonicMs() - before
-        #expect(elapsed < 100)
-    }
 }
 
 @Suite("ReconnectGate")

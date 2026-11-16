@@ -5,9 +5,10 @@
 // rate-limited per reader (ReconnectDebounce) and serialized process-wide
 // (ReconnectGate).
 //
-//   await reconnectDebounce.waitForDebounce()
-//   await ReconnectGate.shared.acquire()
-//   reconnectDebounce.markReconnect()
+//   let delay = reconnectDebounce.remainingDelay(now: reconnectGateNow())
+//   if delay > .zero { try? await Task.sleep(for: delay) }
+//   guard await ReconnectGate.shared.acquire() == .granted else { /* retry */ }
+//   reconnectDebounce.markReconnect(now: reconnectGateNow())
 //   try startPipeline(...)
 //   await ReconnectGate.shared.release()
 
@@ -26,8 +27,7 @@ extension Constants {
     public static let reconnectDebounceSeconds: UInt64 =
         UInt64(envInt("RECONNECT_DEBOUNCE_SECONDS") ?? 5)
 
-    /// Age (s) after which a queued waiter is no longer granted the gate. It is
-    /// checked only inside `release()`; nothing wakes a waiter on a timer.
+    /// Longest one `ReconnectGate.acquire()` waits before returning `.timedOut`.
     /// RECONNECT_LOCK_TIMEOUT_SECONDS.
     public static let reconnectLockTimeoutSeconds: UInt64 =
         UInt64(envInt("RECONNECT_LOCK_TIMEOUT_SECONDS") ?? 30)
@@ -35,15 +35,21 @@ extension Constants {
 
 // MARK: - ReconnectGate
 
-/// Serializes pipeline rebuilds: one holder at a time, FIFO waiters.
+public enum ReconnectGateAcquisition: Sendable, Equatable {
+    /// The caller owns the gate and must call `release()` once.
+    case granted
+    /// The wait expired. The caller does not own the gate: no rebuild, no `release()`.
+    case timedOut
+    /// The calling task was cancelled. Same ownership rules as `.timedOut`.
+    case cancelled
+}
+
+/// Serializes pipeline rebuilds: one owner at a time, FIFO waiters.
 ///
-/// Waiters resume only when the holder calls `release()`. If the holder never
-/// releases, waiters stay suspended; there is no timeout wakeup and no
-/// cancellation. At `release()`, waiters queued longer than
-/// `reconnectLockTimeoutSeconds` are resumed *without* the lock, and the first
-/// younger waiter is resumed as the new holder, so an expired waiter can
-/// rebuild concurrently with the holder, and its own later `release()` clears
-/// the lock while the holder is still inside.
+/// Each waiter has an id and a timer. Grant, timeout and cancellation all
+/// resolve by removing the waiter by id, and only the path that removes it
+/// resumes its continuation, so each is resumed exactly once. `release()` hands
+/// ownership to exactly one waiter.
 public actor ReconnectGate {
 
     // MARK: Shared singleton
@@ -55,119 +61,139 @@ public actor ReconnectGate {
 
     // MARK: State
 
-    private var locked: Bool = false
+    private struct Waiter {
+        let id: UInt64
+        let continuation: CheckedContinuation<ReconnectGateAcquisition, Never>
+        let timer: Task<Void, Never>
+    }
 
-    /// FIFO waiters with their monotonic enqueue time (ns).
-    private var waiters: [(continuation: CheckedContinuation<Void, Never>, enqueuedNs: UInt64)] = []
+    /// True while an owner holds the gate, including during a hand-off.
+    private var locked: Bool = false
+    private var nextWaiterID: UInt64 = 0
+    private var waiters: [Waiter] = []
 
     private let logger = Logger(label: "ReconnectGate")
 
+    /// Queued waiters; for tests and diagnostics.
+    public var waiterCount: Int { waiters.count }
+
     // MARK: Lock acquisition / release
 
-    public func acquire() async {
+    /// Returns `.granted` at once if the gate is free; otherwise suspends until
+    /// ownership is handed over, `timeout` elapses, or the task is cancelled.
+    /// Only `.granted` means the caller owns the gate.
+    @discardableResult
+    public func acquire(
+        timeout: Duration = .seconds(Int64(Constants.reconnectLockTimeoutSeconds))
+    ) async -> ReconnectGateAcquisition {
+        if Task.isCancelled { return .cancelled }
         guard locked else {
             locked = true
-            return
+            return .granted
         }
-        let enqueuedNs = currentNs()
-        await withCheckedContinuation { continuation in
-            waiters.append((continuation: continuation, enqueuedNs: enqueuedNs))
+
+        let id = nextWaiterID
+        nextWaiterID &+= 1
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<ReconnectGateAcquisition, Never>) in
+                // Cancelled between the check above and registration.
+                if Task.isCancelled {
+                    continuation.resume(returning: .cancelled)
+                    return
+                }
+                let timer = Task { [weak self] in
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    await self?.expire(id)
+                }
+                waiters.append(Waiter(id: id, continuation: continuation, timer: timer))
+            }
+        } onCancel: {
+            Task { await self.cancel(id) }
         }
-        // Resumed by release(), either as the new holder or, if expired,
-        // without the gate.
     }
 
-    /// Call after the rebuild, whether it succeeded or failed.
+    /// Call after the rebuild, whether it succeeded or failed. Only the task
+    /// whose `acquire()` returned `.granted` may call it.
     public func release() {
-        locked = false
-        resumeNextWaiter()
+        guard locked else {
+            logger.warning("ReconnectGate: release() called while not held; ignored")
+            return
+        }
+        guard !waiters.isEmpty else {
+            locked = false
+            return
+        }
+        let next = waiters.removeFirst()
+        next.timer.cancel()
+        // `locked` stays true: ownership moves directly to `next`.
+        next.continuation.resume(returning: .granted)
     }
 
     // MARK: Private helpers
 
-    private func resumeNextWaiter() {
-        let timeoutNs = Constants.reconnectLockTimeoutSeconds * 1_000_000_000
-        let nowNs = currentNs()
+    private func expire(_ id: UInt64) {
+        guard let waiter = remove(id) else { return }
+        logger.warning(
+            "ReconnectGate: acquire timed out; caller must not rebuild",
+            metadata: ["waiters": "\(waiters.count)"]
+        )
+        waiter.continuation.resume(returning: .timedOut)
+    }
 
-        while !waiters.isEmpty {
-            let waiter = waiters.removeFirst()
-            let waited = nowNs > waiter.enqueuedNs ? nowNs - waiter.enqueuedNs : 0
+    private func cancel(_ id: UInt64) {
+        guard let waiter = remove(id) else { return }
+        waiter.continuation.resume(returning: .cancelled)
+    }
 
-            if waited < timeoutNs {
-                locked = true
-                waiter.continuation.resume()
-                return
-            } else {
-                // Expired: resumed without the lock. The caller cannot tell and
-                // proceeds as if it held the gate.
-                logger.warning(
-                    "ReconnectGate: waiter timed out, resuming without lock",
-                    metadata: ["waitedSeconds": "\(waited / 1_000_000_000)"]
-                )
-                waiter.continuation.resume()
-            }
-        }
+    private func remove(_ id: UInt64) -> Waiter? {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return nil }
+        let waiter = waiters.remove(at: index)
+        waiter.timer.cancel()
+        return waiter
     }
 }
 
 // MARK: - ReconnectDebounce
 
-/// Per-reader rebuild timestamp and the sleep that enforces the debounce floor.
+/// Per-reader rebuild timestamp, owned by the reader actor.
 ///
-/// The `@unchecked Sendable` is not compiler-verified and the class has no lock.
-/// `markReconnect()` runs on the owning reader actor, but the `async`
-/// `waitForDebounce` methods are nonisolated, so they read `lastReconnectNs` on
-/// the global executor. It is race-free only because the one owning reader
-/// awaits each call before making the next.
-public final class ReconnectDebounce: @unchecked Sendable {
+/// A plain value: it reads no clock and never sleeps. The actor passes `now`
+/// (see `reconnectGateNow()`), sleeps for `remainingDelay`, then calls
+/// `markReconnect(now:)`, so state stays on the actor and tests inject a clock.
+public struct ReconnectDebounce: Sendable {
 
-    private var lastReconnectNs: UInt64 = 0
-    private let logger: Logger
+    /// Monotonic ns of the last rebuild; nil until the first `markReconnect`.
+    private var lastReconnectNs: UInt64?
 
-    public init(label: String) {
-        self.logger = Logger(label: "ReconnectDebounce[\(label)]")
-    }
+    public init() {}
 
-    /// Sleeps until `reconnectDebounceSeconds` have passed since `markReconnect()`.
-    /// Called before the exponential backoff, so the floor applies even when the
-    /// backoff is short.
-    public func waitForDebounce() async {
-        await waitForDebounce(floorSeconds: Constants.reconnectDebounceSeconds)
-    }
-
-    public func waitForDebounce(floorSeconds: UInt64) async {
-        let floorNs = floorSeconds * 1_000_000_000
-        guard lastReconnectNs > 0 else { return }
-
-        let nowNs = currentNs()
-        let elapsed = nowNs > lastReconnectNs ? nowNs - lastReconnectNs : 0
-        guard elapsed < floorNs else { return }
-
-        let remaining = floorNs - elapsed
-        logger.info(
-            "Reconnect debounce: sleeping to enforce floor",
-            metadata: [
-                "floorSeconds": "\(Constants.reconnectDebounceSeconds)",
-                "remainingMs": "\(remaining / 1_000_000)",
-            ]
-        )
-        try? await Task.sleep(nanoseconds: remaining)
+    /// Time left before the next rebuild may start; `.zero` if none has been
+    /// recorded or the floor has passed. Called before the exponential backoff,
+    /// so the floor holds even when the backoff is short.
+    public func remainingDelay(
+        now: UInt64,
+        floorSeconds: UInt64 = Constants.reconnectDebounceSeconds
+    ) -> Duration {
+        guard let last = lastReconnectNs else { return .zero }
+        let floorNs = floorSeconds &* 1_000_000_000
+        let elapsed = now > last ? now - last : 0
+        guard elapsed < floorNs else { return .zero }
+        return .nanoseconds(Int64(clamping: floorNs - elapsed))
     }
 
     /// Call immediately before the rebuild, so the floor is measured from the
     /// rebuild rather than from the error that caused it.
-    public func markReconnect() {
-        lastReconnectNs = currentNs()
+    public mutating func markReconnect(now: UInt64) {
+        lastReconnectNs = now
     }
 }
 
 // MARK: - Monotonic clock helper
 
 /// CLOCK_MONOTONIC nanoseconds, immune to wall-clock steps.
-func reconnectGateNow() -> UInt64 {
+public func reconnectGateNow() -> UInt64 {
     var ts = timespec()
     clock_gettime(CLOCK_MONOTONIC, &ts)
     return UInt64(ts.tv_sec) * 1_000_000_000 + UInt64(ts.tv_nsec)
 }
-
-private func currentNs() -> UInt64 { reconnectGateNow() }
