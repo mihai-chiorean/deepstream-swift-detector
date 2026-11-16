@@ -1,13 +1,11 @@
 import Foundation
 import Crypto
 
-/// Dark-mode configuration for the tracker-evidence observer.
 public enum TrackerEvidenceMode: Sendable, Equatable {
     case off
     case observe
 
-    /// Parse the environment strictly so an operator typo cannot silently
-    /// disable the observer. Observe mode currently has NvDCF-only semantics.
+    /// Strict, so a typo fails instead of silently disabling the observer.
     public init(environment: [String: String]) throws {
         switch environment["TRACKER_EVIDENCE_MODE"] {
         case nil, "off":
@@ -43,9 +41,8 @@ public struct TrackerConfigMaterialization: Sendable, Equatable {
     public let effectiveSHA256: String
 }
 
-/// Deterministically derives the observer NvDCF YAML from the canonical file.
-/// The only permitted semantic change is
-/// TargetManagement.outputShadowTracks: 1.
+/// Derives the observer NvDCF YAML from the canonical file; the only change
+/// is TargetManagement.outputShadowTracks: 1.
 public enum TrackerEvidenceConfigMaterializer {
     public static func effectiveContent(from canonical: String) throws -> String {
         guard !canonical.contains("\r") else {
@@ -90,9 +87,7 @@ public enum TrackerEvidenceConfigMaterializer {
             }
         }
 
-        // Validate every section against the unmodified input before inserting
-        // the observer key. This keeps section indexes stable and makes the
-        // single permitted edit easy to audit.
+        // Validate against the unmodified input so section indexes stay stable.
         let visualRange = sectionBodyRange(start: visualSections[0], lines: lines)
         let visualTypes = visualRange.compactMap { index -> String? in
             guard let pair = keyValue(lines[index]), pair.key == "visualTrackerType" else { return nil }
@@ -178,9 +173,8 @@ public struct TrackerShadowObservationResult: Sendable, Equatable {
     public let transitions: [TrackerShadowTransition]
 }
 
-/// Pure, pipeline-lifecycle-owned derivation over raw DeepStream evidence.
-/// It measures consecutive INACTIVE observations only; it does not predict
-/// boxes, invent ACTIVE states, or turn metadata absence into physical absence.
+/// Counts consecutive INACTIVE observations. It never predicts boxes, invents
+/// ACTIVE states, or treats missing metadata as a missing object.
 public struct TrackerShadowEvidenceObserver: Sendable {
     private var previousFrame: UInt32?
     private var previousAvailability: TrackerShadowMetaAvailability?
@@ -269,9 +263,8 @@ public struct TrackerShadowEvidenceObserver: Sendable {
     }
 }
 
-/// Per-frame JSON encoder shared by SSE and MQTT. Keeping it in DetectorCore
-/// makes the dark-mode byte contract and additive observer shape executable
-/// regression tests rather than review-only claims.
+/// Per-frame JSON shared by SSE and MQTT. Lives in DetectorCore so tests can
+/// pin the exact bytes.
 public enum DetectionFramePayloadEncoder {
     public static func encode(
         _ frame: DetectionFrame,
@@ -292,8 +285,7 @@ public enum DetectionFramePayloadEncoder {
         var json: String
         switch overlayIdentityMode {
         case .off:
-            // This literal is the production v1 byte contract. Keep this path
-            // isolated so an unset/off flag cannot change one byte.
+            // The v1 byte contract; the observer flag must not change it.
             json = "{\"frameNum\":\(frameNum),\"ptsNs\":\(ptsNs),\"rtpTimestamp90k\":\(rtpTs),\"timestampMs\":\(nowMs),\"detections\":["
         case .shadow:
             let identity = OverlayFrameIdentityNormalizer.normalize(

@@ -1,15 +1,5 @@
 // MotionDiffReader.swift
-// T-merge: this file previously owned the independent motion-diff pipeline
-// (rtspsrc → nvv4l2decoder → tee → [motion_sink, shm_sink]).
-//
-// After T-merge all pipeline logic lives in GStreamerFrameReader.swift under
-// UnifiedPipelineReader. The public surface previously exposed by
-// MotionDiffReaderWrapper is now on GStreamerReader.
-//
-// This file is intentionally minimal. It exists only to keep the
-// MOTION_DIFF_ENABLED opt-in gate visible near its historical home and to
-// provide the MotionDiffReaderWrapper type alias used during the transition.
-// T-clip and T-audit2 may delete it entirely.
+// Gates the SHM capture callbacks on MOTION_DIFF_ENABLED.
 
 import CGStreamer
 import DetectorCore
@@ -27,15 +17,9 @@ import Logging
     internal import Foundation
 #endif
 
-// MARK: - MotionDiffReaderWrapper (delegation shim)
+// MARK: - MotionDiffReaderWrapper
 
-/// Thin shim retained for Detector.swift call-site compatibility.
-///
-/// Previously this type owned an independent GStreamer pipeline. After T-merge
-/// it delegates to the unified GStreamerReader which already owns the shared
-/// pipeline and the motion-diff branch within it.
-///
-/// Callers should transition to using GStreamerReader directly.
+/// Exposes `GStreamerReader`'s SHM callbacks only when MOTION_DIFF_ENABLED=1.
 struct MotionDiffReaderWrapper: Sendable {
     private let reader: GStreamerReader
 
@@ -50,7 +34,6 @@ struct MotionDiffReaderWrapper: Sendable {
         self.reader = reader
     }
 
-    /// Build the SHM capture callbacks suitable for injecting into TriggerEngine.
     func makeShmCallbacks() async -> (
         start: (@Sendable (String, UInt64) -> Bool)?,
         finalize: (@Sendable () -> String?)?

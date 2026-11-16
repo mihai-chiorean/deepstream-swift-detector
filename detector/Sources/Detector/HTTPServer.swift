@@ -1,42 +1,7 @@
 // HTTPServer.swift
-// HTTP server for the Swift DeepStream detector.
-//
-// Exposes:
-//   GET /metrics                      - Prometheus text format metrics
-//   GET /health                       - JSON health check
-//   GET /stream                       - 301 redirect to /webrtc/relayed/whep (WHEP endpoint)
-//   GET /api/detections/stream        - Server-Sent Events: per-frame detection JSON over HTTP/1.1
-//   GET /api/vlm_descriptions         - Recent VLM descriptions
-//   GET /api/vlm_status               - VLM service availability
-//   GET /api/shm                      - JSON list of live SHM capture registry entries
-//   DELETE /api/shm/{uuid}            - Consumer-done callback for a SHM capture
-//
-// Stage 2: The /stream MJPEG endpoint is replaced by a 301 redirect to
-// the go2rtc WebRTC endpoint. The MJPEGSidecar and valve wiring are gone.
-// Video is delivered by go2rtc via WebRTC (browsers reach go2rtc directly);
-// the detector only publishes detections.
-//
-// Transport: plain HTTP/1.1, no TLS. The detector runs on a trusted LAN;
-// clients (e.g. a dashboard backend) connect directly.
-//
-// /api/detections/stream: SSE endpoint consumed by the dashboard EventSource.
-// Each detection frame is emitted as one SSE event:
-//
-//     data: {"frameNum":42,"ptsNs":...,"detections":[...]}\n\n
-//
-// The double newline is the SSE event separator. A `: keepalive\n\n`
-// comment is sent every 15 s so idle intermediaries don't close us.
-//
-// Streaming pattern: ResponseBody(contentLength: nil) { writer in ... }
-// is the canonical Hummingbird 2.x form for unbounded streams. The writer
-// is `inout any ResponseBodyWriter` and is NOT Sendable, so all writes
-// happen on the closure's stack frame; two producer tasks (broadcaster
-// forwarder + 15 s keepalive timer) push `SSEEvent` values into a merged
-// AsyncStream that the single consumer loop drains into the writer.
-// Disconnects (write error, cancellation, broadcaster stop) flow into a
-// `defer` that unsubscribes the client.
-//
-// Port: 9090 (matching Python detector default)
+// Plain HTTP/1.1 API on port 9090: metrics, health/readiness, zone status and
+// reload, the SSE detection stream, VLM descriptions and the SHM capture
+// registry. Video is served by go2rtc, not by the detector.
 
 import DetectorCore
 import Hummingbird
@@ -60,8 +25,6 @@ actor DetectorState: Sendable {
         let recentStreams: Int
         let staleStreams: [String]
     }
-
-    // MARK: Detection broadcaster
 
     private(set) var detectionBroadcaster: DetectionBroadcaster?
     private var frameReadiness: StreamReadinessTracker
@@ -139,16 +102,13 @@ struct AllOriginsMiddleware<Context: RequestContext>: RouterMiddleware {
 
 // MARK: - SSE event type
 
-/// Internal merged-stream marker for the SSE writer loop.
-/// `.data` carries an already-encoded detection JSON string.
-/// `.keepalive` is emitted by the timer task and writes a `: keepalive\n\n` comment.
+/// One item of the merged SSE writer stream: an encoded frame or a keepalive.
 private enum SSEEvent: Sendable {
     case data(String)
     case keepalive
 }
 
-/// Escape a string for inclusion as a JSON string value.
-/// Only escapes the characters that must be escaped per RFC 8259.
+/// Escapes only the characters RFC 8259 requires inside a JSON string.
 private func jsonEscape(_ s: String) -> String {
     var out = ""
     out.reserveCapacity(s.utf8.count)
@@ -185,9 +145,6 @@ func buildRouter(
     let router = Router(context: BasicRequestContext.self)
     router.middlewares.add(AllOriginsMiddleware())
 
-    // ------------------------------------------------------------------
-    // GET /metrics  - Prometheus text exposition format
-    // ------------------------------------------------------------------
     router.get("metrics") { _, _ -> Response in
         let body = metrics.render()
         var headers = HTTPFields()
@@ -199,9 +156,7 @@ func buildRouter(
         )
     }
 
-    // ------------------------------------------------------------------
-    // GET /health, /healthz, /readyz - frame-flow readiness
-    // ------------------------------------------------------------------
+    // Health and readiness both report frame flow.
     @Sendable func healthResponse() async throws -> Response {
         let readiness = await state.readiness()
         let validity = await sceneValidityChecker.snapshot()
@@ -229,11 +184,8 @@ func buildRouter(
     router.get("healthz") { _, _ async throws -> Response in try await healthResponse() }
     router.get("readyz") { _, _ async throws -> Response in try await healthResponse() }
 
-    // ------------------------------------------------------------------
-    // GET/POST /api/zones/{status,reload} — authoritative ZoneSpec ack.
-    // Reload is explicit and monotonic; a changed file with the same/older
-    // revision is rejected by SceneZonesStore.
-    // ------------------------------------------------------------------
+    // Zone reload is explicit and monotonic: SceneZonesStore rejects a file
+    // whose revision is not newer than the loaded one.
     router.get("api/zones/status") { _, _ async throws -> Response in
         let payload = await sceneValidityChecker.snapshot()
         let json = try JSONEncoder().encode(payload)
@@ -304,13 +256,7 @@ func buildRouter(
         }
     }
 
-    // ------------------------------------------------------------------
-    // GET /stream  - 301 redirect to WHEP WebRTC endpoint
-    //
-    // Stage 2: MJPEG is gone. Anything still hitting /stream is redirected
-    // to the go2rtc WebRTC endpoint. RTCPeerConnection clients should POST
-    // directly to go2rtc's WebRTC API.
-    // ------------------------------------------------------------------
+    // Video comes from go2rtc; /stream redirects to its WHEP endpoint.
     router.get("stream") { _, _ -> Response in
         var headers = HTTPFields()
         headers[.location] = "/webrtc/relayed/whep"
@@ -321,24 +267,14 @@ func buildRouter(
         )
     }
 
-    // ------------------------------------------------------------------
-    // GET /api/detections/stream  - Server-Sent Events
-    //
-    // SSE endpoint consumed by the dashboard EventSource. Each detection
-    // frame is emitted as one SSE event:
-    //
-    //     data: {"frameNum":42,"ptsNs":...,"detections":[...]}\n\n
-    //
-    // A `: keepalive\n\n` comment is sent every 15 s so idle
-    // intermediaries don't close us. The writer stays on the closure stack
-    // (never captured by a Task) so the inout existential is safe.
-    // ------------------------------------------------------------------
+    // Server-Sent Events: one `data: <frame JSON>` event per detection frame,
+    // plus a `: keepalive` comment every 15 s. The writer is not Sendable, so
+    // only this closure writes to it; two producer tasks feed a merged stream.
     router.get("api/detections/stream") { _, _ -> Response in
         var headers = HTTPFields()
         headers[.contentType] = "text/event-stream"
         headers[.cacheControl] = "no-cache"
-        // Nginx-style hint: don't buffer the response. A reverse proxy doesn't
-        // buffer either, but this is the conventional SSE belt-and-braces.
+        // Asks nginx-style reverse proxies not to buffer the stream.
         headers[HTTPField.Name("X-Accel-Buffering")!] = "no"
 
         let body = ResponseBody(contentLength: nil) { writer in
@@ -349,15 +285,12 @@ func buildRouter(
 
             let (clientID, messageStream) = await broadcaster.subscribe()
 
-            // Merged event channel: keepalive ticks + detection JSON payloads.
-            // bufferingNewest(8) protects against a slow TCP socket; old
-            // detection frames are dropped before the keepalive timer can
-            // starve.
+            // A slow socket drops the oldest queued events instead of
+            // growing the buffer.
             let (events, eventsCont) = AsyncStream<SSEEvent>.makeStream(
                 bufferingPolicy: .bufferingNewest(8)
             )
 
-            // Producer 1: forward detection JSON messages.
             let fwdMessages = Task {
                 for await msg in messageStream {
                     eventsCont.yield(.data(msg))
@@ -365,7 +298,6 @@ func buildRouter(
                 eventsCont.finish()
             }
 
-            // Producer 2: 15 s keepalive ticks.
             let fwdTicks = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 15 * 1_000_000_000)
@@ -374,8 +306,7 @@ func buildRouter(
                 }
             }
 
-            // Initial comment primes the stream: some proxies/browsers only
-            // surface the connection as "open" once a first byte arrives.
+            // Some proxies only report the connection open after a first byte.
             do {
                 try await writer.write(ByteBuffer(string: ": connected\n\n"))
 
@@ -391,7 +322,6 @@ func buildRouter(
                 // TCP drop or client close — normal. Fall through to teardown.
             }
 
-            // Teardown: stop producers, unsubscribe, finish the writer.
             fwdMessages.cancel()
             fwdTicks.cancel()
             await broadcaster.unsubscribe(id: clientID)
@@ -401,9 +331,6 @@ func buildRouter(
         return Response(status: .ok, headers: headers, body: body)
     }
 
-    // ------------------------------------------------------------------
-    // GET /api/vlm_descriptions  - Recent VLM descriptions
-    // ------------------------------------------------------------------
     router.get("api/vlm_descriptions") { _, _ -> Response in
         let descriptions = await vlmClient.getRecentDescriptions()
         let encoder = JSONEncoder()
@@ -422,9 +349,6 @@ func buildRouter(
         )
     }
 
-    // ------------------------------------------------------------------
-    // GET /api/vlm_status  - VLM service availability
-    // ------------------------------------------------------------------
     router.get("api/vlm_status") { _, _ -> Response in
         let available = await vlmClient.available
         let json = "{\"available\":\(available)}"
@@ -437,14 +361,7 @@ func buildRouter(
         )
     }
 
-    // ------------------------------------------------------------------
-    // GET /api/shm  - JSON list of live SHM capture registry entries
-    //
-    // Debug / introspection endpoint for the SHM capture registry. Returns the current set
-    // of capture entries the detector is tracking, sorted oldest-first.
-    // Consumers (verifier, dashboards) can poll this to discover live
-    // captures without scanning the directory.
-    // ------------------------------------------------------------------
+    // Live SHM capture entries, oldest first.
     router.get("api/shm") { _, _ -> Response in
         let entries = await shmRegistry.snapshot()
         let encoder = JSONEncoder()
@@ -463,20 +380,9 @@ func buildRouter(
         )
     }
 
-    // ------------------------------------------------------------------
-    // DELETE /api/shm/{uuid}  - Consumer-done callback
-    //
-    // The SHM verifier (or any other consumer) calls this once it has
-    // finished reading the capture file. The detector deletes the file
-    // and drops the registry entry. ENOENT on the file is treated as
-    // success — somebody else (operator, TTL sweep) got there first.
-    //
-    // Returns:
-    //   204 No Content  - file deleted (or already gone)
-    //   400 Bad Request - uuid path component is not a valid UUID
-    //   404 Not Found   - uuid is not in the registry
-    //   500 Internal    - unlink failed with a non-ENOENT errno
-    // ------------------------------------------------------------------
+    // A consumer calls this when it has finished reading a capture; the file
+    // is deleted and the entry dropped. 204 (also when the file is already
+    // gone), 400 bad UUID, 404 unknown UUID, 500 unlink failure.
     router.delete("api/shm/:uuid") { _, context -> Response in
         let uuidStr = (try? context.parameters.require("uuid", as: String.self)) ?? ""
         guard let uuid = UUID(uuidString: uuidStr) else {
@@ -525,8 +431,8 @@ private struct VLMDescriptionsResponse: Encodable {
 
 // MARK: - SHM response types
 
-/// Mirrors `ShmCaptureEntry` with `createdNs` exposed as a string-encoded
-/// number to avoid any JSON-int-precision footgun for 64-bit timestamps.
+/// `createdNs` is a string: JSON clients that parse numbers as doubles would
+/// lose precision on 64-bit nanosecond timestamps.
 private struct ShmRegistryEntryResponse: Encodable {
     let uuid: String
     let path: String
@@ -569,9 +475,7 @@ func startHTTPServer(
         imageQualityMonitor: imageQualityMonitor
     )
 
-    // Plain HTTP/1.1 — no TLS, no ALPN, no HTTP/2.
-    // The detector runs on a trusted LAN; a single trusted backend is the only
-    // client. TLS earns nothing here.
+    // Plain HTTP/1.1 without TLS: the detector serves a trusted LAN only.
     let app = Application(
         router: router,
         configuration: .init(

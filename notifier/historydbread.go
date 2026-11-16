@@ -1,17 +1,12 @@
 // historydbread.go — indexed read paths for the SQLite history store.
-// Every reader that used to pay the whole-file parse + fold now
-// runs an indexed query against the materialized events table:
 //
-//   - GET /api/events/history      → range scan on events_at, newest-first.
-//   - GET /api/events/pending-description and the 30 s metrics ticker → the
-//     events_pending partial index (is_alert=1 AND described=0), with the
-//     clip-retention filter applied in Go so the served queue is byte-identical
-//     to the JSONL backend's (clip.t1 can both expire a recent GONE and keep an
-//     out-of-window original actionable — see pendingDescriptionStates).
-//   - PATCH's event lookup         → primary-key select + the pending map for
-//     the enqueue→commit read-your-writes window.
+//   - GET /api/events/history      → range scan on events_at, newest first.
+//   - pending-description and the metrics ticker → the events_pending partial
+//     index (is_alert=1 AND described=0), with the clip-retention filter in Go
+//     so the result matches the JSONL backend (see pendingDescriptionStates).
+//   - PATCH's event lookup         → primary-key select plus the pending map.
 //
-// The amendments journal is deliberately absent from every query here.
+// The amendments journal is never queried here.
 package main
 
 import (
@@ -64,12 +59,9 @@ func scanHistoryEventRow(scan func(dest ...any) error) (protocol.EventJSON, erro
 }
 
 // serveHistory handles GET /api/events/history?since=<RFC3339>&limit=<n> for
-// the SQLite backend. Parameter validation, defaults, and the response shape
-// mirror (*eventStore).serveHistory exactly (the cross-backend equivalence
-// test compares served bytes); only the data path differs — an indexed range
-// scan instead of a full-file fold. Rows come back newest-first with the
-// insertion rowid as the tie-break, matching the JSONL fold's stable
-// first-seen ordering for equal timestamps.
+// the SQLite backend. Validation and response shape match
+// (*eventStore).serveHistory byte for byte (an equivalence test checks this).
+// Rows are newest-first with rowid as the tie-break, matching the JSONL fold.
 func (s *sqliteEventStore) serveHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 
@@ -136,24 +128,17 @@ func (s *sqliteEventStore) serveHistory(w http.ResponseWriter, r *http.Request) 
 	_, _ = w.Write(body)
 }
 
-// newestRecord returns the folded record for eventID: the materialized events
-// row overlaid with any records still in the enqueue→commit window (the
-// pending map), applying the same non-empty-keys-win rule the write-time fold
-// uses. `at` stays the original event time throughout — a pending amendment
-// never advances it. The synthetic noid keyspace is refused so an
-// uncorrelatable legacy record can never be addressed (the JSONL fold's NUL-
-// byte keys were equally unreachable).
+// newestRecord returns the folded record for eventID: the events row overlaid
+// with any still-pending records, using the write-time fold rule. `at` never
+// advances. The noid keyspace is refused so uncorrelatable records cannot be
+// addressed.
 func (s *sqliteEventStore) newestRecord(eventID string) (protocol.EventJSON, bool) {
 	if eventID == "" || strings.HasPrefix(eventID, noIDKeyPrefix) {
 		return protocol.EventJSON{}, false
 	}
-	// Snapshot the pending map BEFORE the database query. A record leaves the
-	// map only after its commit attempt, so with this ordering a record that
-	// was admitted before this call is guaranteed visible in at least one of
-	// the two sources — pending-then-DB closes the commit-boundary window where
-	// DB-then-pending could 404 a record that committed (and left the map)
-	// between the two reads. A record seen in BOTH (committed after the
-	// snapshot) is harmlessly overlaid twice: the fold is idempotent.
+	// Snapshot pending before querying the database. A record leaves pending
+	// only after its commit attempt, so it is visible in at least one source;
+	// seeing it in both is harmless because the fold is idempotent.
 	s.mu.Lock()
 	entries := make([]sqliteAppend, len(s.pending[eventID]))
 	copy(entries, s.pending[eventID])

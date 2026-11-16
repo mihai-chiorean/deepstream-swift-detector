@@ -1,31 +1,24 @@
 // historydb.go — SQLite-backed durable event history.
 //
-// One WAL-mode database (default /data/notifier/events.db) accessed through
-// github.com/ncruces/go-sqlite3 (CGO-free, wasm2go-translated SQLite) holds two
+// One WAL-mode database (github.com/ncruces/go-sqlite3, CGO-free) with two
 // tables:
 //
-//   - amendments: an INSERT-only journal — every original record and every
-//     amendment (clip pin, description, verifier), raw payload plus a source
-//     tag. Never read on any serving path; it is the append-a-correction audit
-//     record and the -export-jsonl source.
+//   - amendments: INSERT-only journal of every record and amendment (clip pin,
+//     description, verifier) with a source tag. Never read on a serving path;
+//     it is the audit record and the -export-jsonl source.
 //   - events: the materialized fold, one row per event_id. `at` is the
-//     ORIGINAL event time and is never advanced by amendments (the History
-//     ordering fix); `updated_at` tracks the latest amendment; is_alert and
-//     described are computed at write time so the pending-description queue and
-//     the metrics ticker become partial-index queries.
+//     original event time and never moves; `updated_at` tracks the latest
+//     amendment. is_alert and described are computed at write time for
+//     partial-index queries.
 //
-// The writer stays a dedicated goroutine behind the same bounded channel shape
-// as the JSONL store, but batch-commits each drain as ONE transaction (one WAL
-// fsync under synchronous=FULL). Admission splits by record class: routine
-// present/absent edges keep the documented shed-and-count contract; alert-class
-// records (isAlertClass) are never shed — a full channel diverts them into a
-// mutex-guarded overflow the writer drains after the channel. Admission stays
-// O(1) and never blocks the ingest loop.
+// A single writer goroutine drains a bounded channel and commits each drain
+// as one transaction. Routine present/absent edges are shed (and counted) when
+// the channel is full; alert-class records are never shed and go to a
+// mutex-guarded overflow the writer drains next. Admission is O(1) and never
+// blocks ingest.
 //
-// Read-your-writes for the PATCH-races-writer window comes from a small pending
-// map (event_id → queued records, added at enqueue, removed after the commit
-// attempt) consulted by the primary-key lookup — replacing the JSONL store's
-// 512-record recent mirror.
+// A pending map (event_id → queued records) gives read-your-writes to the
+// primary-key lookup between enqueue and commit.
 package main
 
 import (
@@ -49,18 +42,15 @@ import (
 	"github.com/mihai-chiorean/edgelink/eventfeed"
 	"github.com/mihai-chiorean/edgelink/protocol"
 
-	// Registers the "sqlite3" database/sql driver (AOT wasm2go SQLite core;
-	// builds under CGO_ENABLED=0 with no toolchain change).
+	// Registers the "sqlite3" driver; builds with CGO_ENABLED=0.
 	_ "github.com/ncruces/go-sqlite3/driver"
 )
 
-// historyDBSchema is the current SQLite history schema. events_pending is the
-// describe-sidecar's queue and the metrics ticker's source; events_at serves
-// the dashboard's range scan. source_revision and history_meta are the durable
-// synchronization foundation for history-v2; occurrence_exact materializes
-// whether the original timestamp came from the live journal rather than a
-// legacy import. The legacy serving path ignores these columns and remains
-// byte-compatible with the JSONL backend.
+// historyDBSchema is the current SQLite schema. events_pending serves the
+// description queue and metrics; events_at serves range scans.
+// source_revision and history_meta support the v2 sync API;
+// occurrence_exact records whether `at` came from the live journal rather
+// than an import.
 const historyDBSchema = `
 CREATE TABLE IF NOT EXISTS events (          -- the materialized fold; what every read hits
   event_id    TEXT PRIMARY KEY,
@@ -108,24 +98,17 @@ const (
 	amendSourceImport           = "import"
 )
 
-// historyDBDSN builds the SQLite DSN: WAL journaling, synchronous=FULL
-// (COMMIT implies a WAL fsync — the PATCH ack contract's durability), and a
-// 5 s busy timeout for reader/checkpoint contention. busy_timeout comes FIRST:
-// DSN pragmas run in order on every new connection, and journal_mode(wal)
-// itself takes a lock — with the timeout set last, a connection opened while
-// another one still holds the file (e.g. the discarded writer conn of a
-// commit that Stop() cancelled mid-flight) fails the open outright instead of
-// waiting its turn.
+// historyDBDSN builds the SQLite DSN: WAL, synchronous=FULL (COMMIT implies a
+// WAL fsync), and a 5 s busy timeout. busy_timeout must come first: pragmas
+// run in order, and journal_mode(wal) itself takes a lock, so a later timeout
+// would make an open fail instead of wait.
 func historyDBDSN(path string) string {
 	return "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(wal)&_pragma=synchronous(full)"
 }
 
-// historyAtLayout is the stored form of every timestamp column: UTC,
-// fixed-width nanosecond fraction. Unlike RFC3339Nano (which drops trailing
-// zeros and preserves local offsets), this form is LEXICALLY ordered, so the
-// `at` indexes order and range-filter correctly with plain string comparison.
-// Serving re-formats to RFC3339Nano (see servedHistoryAt), which round-trips
-// byte-for-byte for the UTC timestamps the notifier writes.
+// historyAtLayout is the stored timestamp form: UTC with a fixed-width
+// nanosecond fraction, so string comparison orders it (RFC3339Nano does not).
+// servedHistoryAt converts back to RFC3339Nano for the wire.
 const historyAtLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
 // normalizeHistoryAt converts a record timestamp to the stored lexical form. An
@@ -161,42 +144,29 @@ func servedHistoryAt(stored string) string {
 // and PATCH lookups refuse it so an uncorrelatable record can never be amended.
 const noIDKeyPrefix = "noid:"
 
-// historyRetentionInterval schedules the periodic DELETE-based trim (the same
-// 30-day / 10k policy the JSONL rotation enforced, no longer boot-only).
+// historyRetentionInterval schedules the periodic trim (30 days / 10k events).
 const historyRetentionInterval = 24 * time.Hour
 
-// historyDBSchemaVersion is stamped into PRAGMA user_version. A database
-// carrying a NEWER version than this build supports fails the constructor
-// closed (downgrade protection); future migrations key off the stored value.
+// historyDBSchemaVersion is stamped into PRAGMA user_version. A database with
+// a newer version fails the constructor (downgrade protection).
 const historyDBSchemaVersion = 4
 
-// Failed-commit retry policy (alert-class loss requires process
-// death, which covers transient SQLITE_BUSY/I-O/commit failures too — a failed
-// batch retains its alert-class records and re-attempts with capped backoff).
+// Failed-commit retry backoff for retained alert-class records.
 const (
 	historyRetryInitialBackoff = 250 * time.Millisecond
 	historyRetryMaxBackoff     = 5 * time.Second
 )
 
-// Shutdown durability: an orderly Stop() must not discard accepted alerts
-// after one failed commit. The final drain retries with short backoff
-// (100/200/400 ms — bounded so shutdown stays snappy), and anything STILL
-// uncommitted spills to an emergency JSONL sidecar (<db>.lost-alerts.jsonl,
-// appended + fsynced) so the records survive even when SQLite itself is the
-// thing that is broken.
+// Shutdown: the final drain retries with short backoff, then spills anything
+// uncommitted to <db>.lost-alerts.jsonl (appended and fsynced).
 const (
 	historyShutdownRetries   = 3
 	historyShutdownRetryBase = 100 * time.Millisecond
-	// historyShutdownDeadline bounds the ENTIRE final drain (all attempts
-	// included): SQLite's 5 s busy timeout is per statement, so without a
-	// wall-clock cap a wedged database could hold the drain past the
-	// orchestrator's stop grace and the spill would never execute.
+	// historyShutdownDeadline bounds the whole final drain; busy_timeout is
+	// per statement, so without it the spill might never run.
 	historyShutdownDeadline = 5 * time.Second
-	// historyCommitAttemptTimeout bounds every individual commit attempt,
-	// run-loop and drain alike: stuck filesystem I/O (beyond SQLITE_BUSY,
-	// which busy_timeout already bounds) must never wedge the writer
-	// goroutine permanently — a timed-out attempt fails, the alert-class
-	// records go to the retry hold, and the loop keeps serving.
+	// historyCommitAttemptTimeout bounds each commit attempt so stuck I/O
+	// cannot wedge the writer; a timed-out attempt is treated as a failure.
 	historyCommitAttemptTimeout = 30 * time.Second
 )
 
@@ -204,9 +174,7 @@ const (
 const historyLostAlertsSuffix = ".lost-alerts.jsonl"
 
 // sqliteAppend is one queued record. seq is the admission order across the
-// channel AND the overflow, so the writer can restore a total order before
-// folding (two same-id amendments must overlay in admission order even when
-// one traveled through the overflow).
+// channel and the overflow, so same-id amendments fold in admission order.
 type sqliteAppend struct {
 	seq   uint64
 	event protocol.EventJSON
@@ -224,27 +192,22 @@ type sqliteEventStore struct {
 
 	ch chan sqliteAppend
 
-	// mu guards admission state: accepting, seq, overflow, pending, and the
-	// metrics pointer. It is held only for O(1) map/slice/channel operations —
-	// never across database I/O — so Append keeps the hot-path contract.
+	// mu guards accepting, seq, overflow, pending and metrics. It is held only
+	// for O(1) operations, never across database I/O.
 	mu        sync.Mutex
 	accepting bool
 	seq       uint64
-	// overflow holds alert-class records admitted while the channel was full
-	// (the no-shed policy). Unbounded in principle, bounded in
-	// practice by alert rarity; observable via history_alert_overflow.
+	// overflow holds alert-class records admitted while the channel was full.
+	// Bounded in practice by alert rarity; see history_alert_overflow.
 	overflow []sqliteAppend
-	// pending is the read-your-writes map: event_id → records enqueued but not
-	// yet past their commit attempt. Only non-acknowledged records are held
-	// (an acked amendment must not look applied before its 200), matching the
-	// JSONL recent-mirror policy.
+	// pending maps event_id → records enqueued but not yet past their commit
+	// attempt, for read-your-writes. Acked records are excluded so an amendment
+	// does not look applied before its 200.
 	pending map[string][]sqliteAppend
 
 	metrics *notifierMetrics
 
-	// commitFn is the batch-write seam: nil selects writeBatch. Tests inject
-	// failures here to exercise the retained-alert retry path; it is set only
-	// before run() starts, never concurrently.
+	// commitFn replaces writeBatch in tests. Set before run() starts.
 	commitFn func(ctx context.Context, conn *sql.Conn, batch []sqliteAppend) error
 
 	stop   chan struct{}
@@ -254,12 +217,9 @@ type sqliteEventStore struct {
 	dropped atomic.Uint64
 	// overflowLen mirrors len(overflow) for tests.
 	overflowLen atomic.Int64
-	// alertsInFlight counts every admitted alert-class record from admission
-	// until its commit attempt RESOLVES (committed, handed back to an acked
-	// caller, or spilled at shutdown) — records held for retry stay counted.
-	// It backs the history_alert_overflow gauge, so the backlog can never
-	// read zero while an alert sits in the channel, the overflow, a blocked
-	// in-flight transaction, or the retry hold.
+	// alertsInFlight counts admitted alert-class records until their commit
+	// resolves (committed, returned to an acked caller, or spilled); records
+	// held for retry stay counted. It backs history_alert_overflow.
 	alertsInFlight atomic.Int64
 }
 
@@ -276,10 +236,9 @@ func newSQLiteEventStore(dbPath, jsonlPath string, log *slog.Logger) (*sqliteEve
 	if err != nil {
 		return nil, fmt.Errorf("open history db: %w", err)
 	}
-	// Small fixed pool: the writer goroutine pins one connection for its
-	// transactions; the remainder serves reads. Each connection is an
-	// independent SQLite instance with its own linear memory, so a small pool
-	// bounds RSS on the 8 GB board.
+	// Small fixed pool: the writer pins one connection and the rest serve
+	// reads. Each connection is a separate SQLite instance, so the pool size
+	// bounds memory.
 	db.SetMaxOpenConns(3)
 	db.SetMaxIdleConns(3)
 	// Schema versioning: refuse a database stamped by a NEWER notifier (its
@@ -307,24 +266,21 @@ func newSQLiteEventStore(dbPath, jsonlPath string, log *slog.Logger) (*sqliteEve
 		done:      make(chan struct{}),
 		accepting: true,
 	}
-	// Surface an existing emergency spill loudly: it is the reconciliation
-	// artifact of a failed shutdown drain, and silence would defeat it.
+	// Surface an existing emergency spill from a failed shutdown drain.
 	if fi, err := os.Stat(dbPath + historyLostAlertsSuffix); err == nil {
 		log.Warn("emergency alert spill from a previous shutdown exists — reconcile and remove it",
 			"path", dbPath+historyLostAlertsSuffix, "bytes", fi.Size())
 	}
 	if jsonlPath != "" {
 		if err := s.importLegacyJSONL(jsonlPath); err != nil {
-			// Fail closed: a botched import must be seen and fixed, not papered
-			// over by silently serving an empty history while the frozen JSONL
-			// still holds the only copy of 30 days of records.
+			// Fail closed: serving an empty history would hide a botched import
+			// while the JSONL file holds the only copy.
 			_ = db.Close()
 			return nil, fmt.Errorf("import legacy history: %w", err)
 		}
 	}
 	if err := s.retain(context.Background(), nil, time.Now()); err != nil {
-		// Retention failure is non-fatal, matching the JSONL rotate policy: an
-		// oversized history is better than none, and the daily trim retries.
+		// Retention failure is non-fatal; the daily trim retries.
 		log.Warn("event history retention failed", "err", err.Error(), "path", dbPath)
 	}
 	return s, nil
@@ -397,11 +353,8 @@ func (s *sqliteEventStore) enqueue(ev protocol.EventJSON, ack chan error) error 
 		s.overflowLen.Store(int64(len(s.overflow)))
 	}
 	if alert {
-		// Counted from ADMISSION, not from the writer's bookkeeping: the
-		// gauge must show the backlog even while the very first transaction
-		// is blocked in flight. mu is held; publish a fresh Load so
-		// concurrent adjustAlertBacklog publications can never be
-		// overwritten by a staler value.
+		// Counted from admission so the gauge shows a backlog even while the
+		// first transaction is blocked. Publish a fresh Load under mu.
 		s.alertsInFlight.Add(1)
 		if s.metrics != nil {
 			s.metrics.historyAlertOverflow.Store(s.alertsInFlight.Load())
@@ -415,18 +368,14 @@ func (s *sqliteEventStore) enqueue(ev protocol.EventJSON, ack chan error) error 
 
 // --- writer ---
 
-// run drains the append queue into one transaction per drain until Stop() is
-// called, then commits the final batch. It deliberately runs off its OWN stop
-// signal (not the process context) so the store keeps accepting amendments
-// until main explicitly stops it AFTER the pin workers drain — the same
-// pinner-before-store ordering the JSONL store documents. The daily retention
-// trim also runs here so there is exactly one writer.
+// run drains the queue into one transaction per drain until Stop, then
+// commits the final batch. It uses its own stop signal rather than the process
+// context so it accepts amendments until main stops it after the pin workers.
+// Daily retention trimming also runs here, keeping one writer.
 //
-// Failed commits retain their alert-class records (alert loss
-// requires process death, transient commit failures included): retained
-// records are merged ahead of newer arrivals — collect restores total seq
-// order — and re-attempted on the next arrival or a capped-backoff timer,
-// whichever fires first.
+// Alert-class records from a failed commit are retained, merged ahead of
+// newer arrivals in seq order, and retried on the next arrival or a capped
+// backoff timer.
 func (s *sqliteEventStore) run() {
 	defer close(s.done)
 	ctx := context.Background()
@@ -442,20 +391,11 @@ func (s *sqliteEventStore) run() {
 	}
 	retention := time.NewTicker(historyRetentionInterval)
 	defer retention.Stop()
-	// runCtx is cancelled the moment Stop() fires, so a commit ALREADY IN
-	// FLIGHT when shutdown begins is aborted (database/sql rolls the
-	// transaction back on cancellation) instead of running out its 30 s
-	// per-attempt bound before the writer can even see s.stop — the whole
-	// Stop() wall clock is then dominated by the 5 s drain deadline. An
-	// attempt that fails while runCtx is already cancelled resolves NOTHING
-	// (see commitBatch's deferOnCancel): the whole batch is carried intact
-	// into the drain (whose own context is deliberately NOT derived from
-	// runCtx), which gets first crack at committing it before the spill —
-	// select may pick a queued record over the closed stop channel, and an
-	// orderly Stop must not shed on that race. Caveat, stated
-	// honestly: context abortion is only as good as the driver's honoring
-	// of cancellation mid-statement; the drain deadline + spill bound
-	// shutdown regardless for any attempt that does return.
+	// runCtx is cancelled when Stop fires, aborting an in-flight commit
+	// instead of letting it run out its 30 s bound. A batch whose attempt
+	// fails after cancellation is handed intact to the final drain (see
+	// commitBatch's deferOnCancel). This relies on the driver honoring
+	// cancellation; the drain deadline and spill bound shutdown regardless.
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	go func() {
@@ -471,17 +411,12 @@ func (s *sqliteEventStore) run() {
 		}
 		select {
 		case <-s.stop:
-			// Final synchronous drain: by the time Stop() closes s.stop the
-			// admission barrier is up, so everything admitted is already in the
-			// channel, the overflow, or held. An orderly Stop must not discard
-			// accepted alerts after ONE failed commit: retry with short bounded
-			// backoff, then spill anything still uncommitted to the emergency
-			// JSONL sidecar. The WHOLE drain runs under a deadline — SQLite's
-			// 5 s busy timeout applies per statement, so unbounded attempts
-			// could outlive the orchestrator's stop grace and the spill would
-			// never run; the deadline context also aborts an in-flight
-			// transaction (database/sql rolls it back on cancellation), so the
-			// spill always gets its turn before SIGKILL territory.
+			// Final drain: the admission barrier is up, so everything admitted
+			// is in the channel, the overflow, or held. Retry with bounded
+			// backoff, then spill what remains to the emergency JSONL sidecar.
+			// The whole drain runs under a deadline because busy_timeout applies
+			// per statement; the deadline also aborts an in-flight transaction
+			// so the spill always runs.
 			dctx, cancel := context.WithTimeout(ctx, historyShutdownDeadline)
 			lost := s.commitBatch(dctx, conn, s.collect(held, nil), false)
 			for attempt := 0; len(lost) > 0 && attempt < historyShutdownRetries && dctx.Err() == nil; attempt++ {
@@ -510,17 +445,11 @@ func (s *sqliteEventStore) run() {
 	}
 }
 
-// spillLostAlerts is the emergency durable fallback of the shutdown drain:
-// append the raw records as JSONL beside the database, fsync the file AND its
-// parent directory (first creation must survive a crash), so an alert that
-// could not be committed through a broken SQLite still exists on disk for
-// operator reconciliation (the runbook surfaces it; the constructor warns at
-// the next start). Only reached after the bounded shutdown retries are
-// exhausted. The guarantee is CONDITIONAL: the spill shares the database's
-// filesystem, so a disk-full/read-only/I-O outage can fail it too — that
-// terminal loss is logged with the event IDs, never silent. Spilled (or
-// terminally lost) records resolve the alert-backlog counter: they have left
-// the store either way.
+// spillLostAlerts appends records that the shutdown drain could not commit to
+// a JSONL file beside the database, fsyncing the file and its directory. The
+// constructor warns on the next start. The spill shares the database's
+// filesystem and can fail too; that loss is logged with the event IDs.
+// Spilled or lost records leave the alert-backlog counter either way.
 func (s *sqliteEventStore) spillLostAlerts(lost []sqliteAppend) {
 	defer s.adjustAlertBacklog(-int64(len(lost)))
 	ids := make([]string, 0, len(lost))
@@ -584,15 +513,10 @@ func nextHistoryRetryBackoff(cur time.Duration, stillFailing bool) time.Duration
 	return next
 }
 
-// collect gathers everything queued — retained records from failed commits,
-// the channel, then the alert overflow — and restores total admission order by
-// seq so same-id amendments overlay in the order they were accepted.
-//
-// The channel drain and the overflow take happen under ONE hold of the
-// admission mutex (enqueue's channel send is under the same mutex), so the
-// batch is an atomic snapshot of the queue: nothing can be admitted between
-// the two, which is what guarantees a batch never commits a seq while a lower
-// seq remains queued for a later batch (cross-transaction fold ordering).
+// collect gathers retained records, the channel, then the alert overflow, and
+// sorts by seq so same-id amendments apply in admission order. The channel and
+// overflow are taken under one hold of the admission mutex, so a batch never
+// commits a seq while a lower one is still queued.
 func (s *sqliteEventStore) collect(held []sqliteAppend, first *sqliteAppend) []sqliteAppend {
 	batch := make([]sqliteAppend, 0, len(held)+8)
 	batch = append(batch, held...)
@@ -621,31 +545,18 @@ func (s *sqliteEventStore) collect(held []sqliteAppend, first *sqliteAppend) []s
 	return batch
 }
 
-// commitBatch writes the batch in one transaction (one WAL fsync under
-// synchronous=FULL), then resolves the pending map and delivers per-record
-// acks. On a failed commit the batch is partitioned instead of discarded:
+// commitBatch writes the batch in one transaction, then resolves the pending
+// map and delivers acks. On failure the batch is partitioned:
 //
-//   - ack-bearing records (description PATCH) get the error — their caller's
-//     contract is durable-or-retryable, and a retry reuses the same event_id;
-//   - alert-class records WITHOUT an ack are returned for retry (never lost
-//     short of process death) and stay in the pending map, still in-flight;
-//   - routine records are shed and counted, the same documented backpressure
-//     contract admission applies.
+//   - ack-bearing records (description PATCH) get the error; the caller
+//     retries under the same event_id;
+//   - ack-free alert-class records are returned for retry and stay pending;
+//   - routine records are shed and counted.
 //
-// Pending entries are removed for everything except the retained records, so
-// reads reflect database truth plus what is genuinely still in flight.
-//
-// deferOnCancel is set on the run-loop paths (whose context is cancelled the
-// moment Stop() fires): a failure there while ctx is already cancelled means
-// shutdown raced the attempt, not that the database rejected it — select can
-// legitimately pick a queued record over the closed stop channel. Resolving
-// anything on that evidence would shed routine records and error acked callers
-// that the final drain (which runs under its OWN context) is about to commit,
-// so instead the WHOLE batch — routine and ack-bearing included, acks still
-// attached, pending entries and backlog untouched — is handed back intact for
-// the drain. The drain itself passes deferOnCancel=false: when ITS deadline
-// expires the partition below is final, and the spill invariant (spilled
-// records are alert-class, ack-free) holds.
+// With deferOnCancel (run-loop paths), a failure after ctx is cancelled means
+// shutdown raced the attempt, so the whole batch is returned untouched for
+// the final drain. The drain passes false, making its partition final; spilled
+// records are therefore always alert-class and ack-free.
 func (s *sqliteEventStore) commitBatch(ctx context.Context, conn *sql.Conn, batch []sqliteAppend, deferOnCancel bool) (retained []sqliteAppend) {
 	if len(batch) == 0 {
 		return nil
@@ -723,10 +634,8 @@ func (s *sqliteEventStore) commitBatch(ctx context.Context, conn *sql.Conn, batc
 // inline instead, under its existing hold).
 func (s *sqliteEventStore) adjustAlertBacklog(delta int64) {
 	s.alertsInFlight.Add(delta)
-	// Publish a FRESH Load under the same mutex enqueue publishes under:
-	// storing the Add's return value outside the lock could overwrite a
-	// newer concurrent publication with a stale count (gauge stuck at zero
-	// while an alert is pending — review round 4).
+	// Publish a fresh Load under the mutex enqueue uses, so a stale count
+	// cannot overwrite a newer one.
 	s.mu.Lock()
 	if s.metrics != nil {
 		s.metrics.historyAlertOverflow.Store(s.alertsInFlight.Load())
@@ -757,28 +666,18 @@ func (s *sqliteEventStore) beginTx(ctx context.Context, conn *sql.Conn) (*sql.Tx
 		if err == nil {
 			return tx, nil
 		}
-		// The pinned connection is an optimization, not a requirement: on ANY
-		// begin failure fall through to the pool. In particular, an attempt
-		// that Stop() cancelled mid-commit (see run's runCtx) leaves the
-		// pinned conn in one of two zombie shapes depending on how the race
-		// with database/sql's async rollback lands — permanently discarded
-		// (every later use returns ErrConnDone) or still inside the aborted
-		// transaction ("cannot start a transaction within a transaction")
-		// until the rollback lands. Either way the drain and the retry paths
-		// must not burn their bounded attempts against it; the pool opens a
-		// live connection whose busy_timeout waits out the zombie's lock. If
-		// the database itself is broken, the pool fails with the real error.
+		// On any begin failure fall back to the pool. A commit cancelled by
+		// Stop can leave the pinned conn discarded or still inside the aborted
+		// transaction; the pool's fresh connection waits out its lock.
 	}
 	return s.db.BeginTx(ctx, nil)
 }
 
-// applyHistoryRecord folds one record into the two tables: a journal INSERT
-// plus either an events INSERT (first record for the id) or an UPDATE of the
-// folded columns using exactly foldByID's overlay rule — non-empty metadata
-// keys from the later record win, identity and `at` stay from the original,
-// updated_at advances monotonically. The journal's AUTOINCREMENT sequence is
-// the source revision and is stamped on the fold plus the global high
-// watermark in the same transaction. Runs inside the caller's transaction.
+// applyHistoryRecord folds one record into both tables inside the caller's
+// transaction: a journal INSERT plus an events INSERT or UPDATE using
+// foldByID's overlay rule (later non-empty metadata wins; identity and `at`
+// stay; updated_at only advances). The journal sequence is stamped as the
+// source revision and the global high watermark.
 func applyHistoryRecord(tx *sql.Tx, ev protocol.EventJSON) error {
 	payload, err := json.Marshal(ev)
 	if err != nil {
@@ -920,9 +819,7 @@ func monotonicHistoryAt(existing, candidate string) string {
 }
 
 // classifyAmendmentSource derives the journal's coarse audit tag from the
-// amendment's own metadata. It is a best-effort label for forensics — never
-// read on a serving path — so the ambiguity of a description retry that
-// inherits earlier verifier keys is accepted and documented here.
+// amendment's metadata. Forensics only; never read on a serving path.
 func classifyAmendmentSource(md map[string]string) string {
 	switch {
 	case md[descMetaVerifierStatus] != "" || md[descMetaTamperEvidence] != "":
@@ -1003,9 +900,8 @@ func (s *sqliteEventStore) retainPolicy(ctx context.Context, conn *sql.Conn, now
 			return fmt.Errorf("advance retention generation: metadata singleton missing")
 		}
 	}
-	// Journal follows the fold: a journal row whose event row was trimmed is
-	// past the retention horizon too. No-id journal rows map to their events
-	// row via the synthetic noid:<seq> key.
+	// Drop journal rows whose event row was trimmed (no-id rows map via
+	// noid:<seq>).
 	if _, err := tx.Exec(
 		`DELETE FROM amendments WHERE event_id != '' AND event_id NOT IN (SELECT event_id FROM events)`,
 	); err != nil {
@@ -1032,9 +928,8 @@ func (s *sqliteEventStore) retainPolicy(ctx context.Context, conn *sql.Conn, now
 // Stop atomically rejects new admissions, signals the writer's final drain,
 // and blocks until it resolves — commit, or (after the bounded deadline and
 // retries) the emergency alert spill. Idempotent; safe on a nil store.
-// Callers MUST invoke Stop only after every Append-ing worker (e.g. the clip
-// pinner) has finished, so the last batch captures their final amendments —
-// the same contract as the JSONL store.
+// Call it only after every appending worker (e.g. the clip pinner) has
+// finished, so the last batch includes their final amendments.
 func (s *sqliteEventStore) Stop() {
 	if s == nil {
 		return
@@ -1086,16 +981,11 @@ func (s *sqliteEventStore) countReadError() {
 	}
 }
 
-// storageStats reports the database footprint for /metrics: bytes on disk
-// (events.db plus its -wal sidecar) and journal rows. Storage is
-// age-limited and OBSERVED, not hard-bounded: the 10k retention cap bounds
-// folded EVENTS only — every committed correction adds a journal row for as
-// long as its event is retained, and WAL auto-checkpointing is a bound only
-// while checkpoints can actually run. The EXPECTED rate is a few amendments
-// per alert; these gauges are the monitor for that expected-rate assumption
-// (sustained growth is an incident, not noise). Sampled by the 30 s metrics
-// refresher, never on the scrape path. journalRows is -1 when the count
-// query fails.
+// storageStats reports bytes on disk (db plus -wal) and journal rows for
+// /metrics. Retention caps folded events only; journal rows grow with
+// amendments for as long as their event is retained, so these gauges are the
+// monitor for that growth. Sampled by the metrics refresher, never on scrape.
+// journalRows is -1 when the count fails.
 func (s *sqliteEventStore) storageStats() (dbBytes int64, journalRows int64) {
 	for _, p := range []string{s.path, s.path + "-wal"} {
 		if fi, err := os.Stat(p); err == nil {

@@ -67,9 +67,8 @@ type notifierMetrics struct {
 	checkpointLastSavedNano       atomic.Int64
 	checkpointLoadedNano          atomic.Int64
 	checkpointRecoveryPhase       atomic.Int64
-	// Checkpoint write lag: capture time → fsync completion for
-	// durable checkpoint writes. The async transition path makes this the
-	// honest measure of the crash-loss window; the Stage 4 gate bounds it.
+	// Checkpoint write lag: capture time → fsync completion, i.e. the
+	// crash-loss window.
 	checkpointWriteLagNano    atomic.Int64 // gauge: most recent write
 	checkpointWriteLagMaxNano atomic.Int64 // gauge: maximum since process start
 	checkpointWritePending    atomic.Int64 // gauge: dirty, captured, or in-flight semantic write
@@ -457,10 +456,8 @@ func metricsHandler(metrics *notifierMetrics, store historyStore, asymmetricShad
 		fmt.Fprint(&out, "# TYPE sev_notifier_history_db_errors_total counter\n")
 		fmt.Fprintf(&out, "sev_notifier_history_db_errors_total{op=\"write\"} %d\n", historyDBWriteErrors)
 		fmt.Fprintf(&out, "sev_notifier_history_db_errors_total{op=\"read\"} %d\n", historyDBReadErrors)
-		// SQLite footprint monitors (review follow-up: the 10k cap bounds
-		// folded events, not journal/WAL bytes — these gauges watch that).
-		// Values are SAMPLED by the 30 s metrics refresher, never queried
-		// here: the scrape path stays atomic-loads-only.
+		// SQLite footprint: retention bounds folded events, not journal/WAL
+		// bytes. Sampled by the refresher; scrape does atomic loads only.
 		writeMetric("Bytes on disk for the history database plus its WAL sidecar; sampled every 30 s, 0 on the jsonl backend.", "gauge", "sev_notifier_history_db_bytes", historyDBBytes)
 		writeMetric("Rows in the amendments journal; sampled every 30 s, 0 on the jsonl backend, -1 when the count query fails.", "gauge", "sev_notifier_history_journal_rows", historyJournalRows)
 		observationEnabled, observationModeValue := int64(0), int64(0)

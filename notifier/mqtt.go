@@ -1,36 +1,19 @@
-// mqtt.go — MQTT detections consumer (dark by default).
+// mqtt.go — MQTT detections consumer (DETECTIONS_TRANSPORT=mqtt).
 //
-// Selected with DETECTIONS_TRANSPORT=mqtt (default "sse", see main.go). The
-// consumer subscribes to the broker's detections topic with QoS 0 and a clean
-// session — newest-wins is the correct semantic at ~20 FPS; retained topics
-// cover late-joiner state — and feeds every payload through the SAME frame
-// path as the SSE consumer (spatialPipeline.ingestFramePayload → frameClock →
-// processSpatialFrame). The payload bytes are byte-identical to the SSE
-// `data:` payload during migration, so nothing below the framing layer knows
-// which transport delivered the frame.
+// Subscribes to the detections topic with QoS 0 and a clean session, and feeds
+// each payload through the same frame path as SSE (ingestFramePayload). The
+// payload bytes are identical to the SSE `data:` payload.
 //
-// Feed-loss semantics (feedloss.go stays authoritative):
+// Feed loss (feedloss.go stays authoritative):
 //
-//   - A lost broker connection calls feedWatcher.connectionDropped — the very
-//     function the SSE path calls when its stream ends — freezing the
-//     machines fail-closed while runMQTT's capped backoff reconnects.
-//   - Broker unreachable at startup is the same path: connect fails,
-//     connectionDropped fires, the retry loop keeps dialing. No crash, no
-//     alert — identical to SSE-unreachable.
-//   - The retained we/<camera>/health/detector topic is a liveness SUPPLEMENT
-//     only: "offline" (the detector's LWT, or its clean-shutdown publish)
-//     accelerates the DOWN edge through the same connectionDropped path.
-//     "online" is deliberately ignored as a liveness input — no out-of-band
-//     signal can attest the detector→notifier transport leg, so nothing here
-//     unfreezes machines or feeds the stale-frame timer: only a delivered
-//     frame restores (feedWatcher.onFrameArrival), and the 30 s stale-frame
-//     timer remains the authority for a wedged-but-connected pipeline.
+//   - A lost or unreachable broker calls feedWatcher.connectionDropped, as the
+//     SSE path does, while the reconnect loop backs off.
+//   - The retained detector health topic is a supplement only: "offline"
+//     accelerates the down edge; "online" is ignored, because it cannot vouch
+//     for frame delivery. Only a delivered frame restores the feed.
 //
-// Retained state topics (we/<camera>/state/*) are NOT subscribed: they exist
-// for late-joining display consumers; the notifier derives scene validity
-// from the frames themselves. handleMQTTMessage drops anything that is not
-// the detections or health topic, so a stray retained message can never be
-// parsed as a frame.
+// Retained state topics are not subscribed; handleMQTTMessage drops anything
+// other than the detections and health topics.
 package main
 
 import (
@@ -109,22 +92,13 @@ type mqttDialer func(cfg config, onMessage func(topic string, payload []byte), o
 
 // newPahoMQTTClient is the production dialer.
 //
-// Deliberate options:
-//   - ClientID from config (MQTT_CLIENT_ID): client IDs are broker session
-//     keys — a second client connecting with the same ID evicts the first —
-//     so a shadow/canary consumer needs its own ID to coexist with the
-//     production one (see config.MQTTClientID).
-//   - CleanSession(true): no queued backlog on reconnect; the
-//     detections stream is newest-wins and retained topics cover state.
-//   - AutoReconnect/ConnectRetry off: runMQTT owns reconnect + backoff so the
-//     drop edge always reaches feedWatcher.connectionDropped (paho's internal
-//     reconnect would hide it), exactly like runSSE owns its dial loop.
-//   - OrderMatters(true) (also paho's default): all message callbacks run
-//     sequentially on the client's router goroutine, preserving the
-//     single-goroutine discipline frameClock and the machines require —
-//     the MQTT sessions are strictly sequential (a new client is dialed only
-//     after the previous connection reported lost), so the frame path stays
-//     effectively single-threaded across reconnects, as with SSE.
+//   - ClientID from MQTT_CLIENT_ID (see config.MQTTClientID).
+//   - CleanSession(true): no queued backlog on reconnect.
+//   - AutoReconnect/ConnectRetry off: runMQTT owns reconnect so every drop
+//     reaches feedWatcher.connectionDropped.
+//   - OrderMatters(true): callbacks run sequentially on the router goroutine,
+//     and a new client is dialed only after the previous one is lost, so the
+//     frame path stays single-threaded across reconnects.
 func newPahoMQTTClient(cfg config, onMessage func(topic string, payload []byte), onConnectionLost func(error)) mqttClient {
 	opts := mqtt.NewClientOptions().
 		AddBroker(fmt.Sprintf("tcp://%s:%s", cfg.MQTTBrokerHost, cfg.MQTTBrokerPort)).
@@ -159,13 +133,10 @@ type mqttDelivery struct {
 	payload []byte
 }
 
-// mqttDeliveryBuffer keeps Paho's ordered router callback non-blocking while
-// preserving one sequential owner for frameClock and the FSMs. Detection
-// frames are bounded newest-wins; low-rate health messages are never selected
-// as eviction victims and retain their exact position relative to frames.
-//
-// Paho owns message payload bytes after the callback returns, so enqueue makes
-// an explicit copy before publishing the delivery to the worker.
+// mqttDeliveryBuffer keeps Paho's ordered callback non-blocking while giving
+// frameClock and the FSMs one sequential owner. Detection frames are bounded
+// newest-wins; health messages are never evicted and keep their position
+// relative to frames. enqueue copies the payload, which Paho owns.
 type mqttDeliveryBuffer struct {
 	mu              sync.Mutex
 	pending         []mqttDelivery
@@ -415,13 +386,9 @@ func (p *spatialPipeline) handleMQTTMessage(clock *frameClock, topic string, pay
 	}
 }
 
-// handleDetectorHealth applies the health-topic supplement. "offline" — the
-// detector's LWT firing, or its clean-shutdown publish — accelerates the
-// feed-down edge through the same connectionDropped path the transport drop
-// uses: faster than the 30 s stale timer for process death, and fail-closed
-// by construction (idempotent while already down). Every other value,
-// "online" included, is log-only: the stale-frame timer stays the liveness
-// authority, and only a delivered frame may restore or feed liveness.
+// handleDetectorHealth: "offline" (the detector's LWT or clean shutdown)
+// accelerates the feed-down edge via connectionDropped. Every other value,
+// "online" included, is logged only; only a delivered frame restores liveness.
 func (p *spatialPipeline) handleDetectorHealth(payload []byte) {
 	status := strings.TrimSpace(string(payload))
 	if status == "offline" {

@@ -1,8 +1,5 @@
-// SceneZonesTests.swift
-// Tests for SceneZones — schema parsing, footpoint zone membership, calibration
-// hash stability, env-var loading precedence, and validation error paths.
-//
-// ZoneSpec is the versioned JSON schema decoded by DetectorCore.SceneZones.
+// SceneZones: ZoneSpec parsing and validation, footpoint membership,
+// calibration hash, and env-var loading precedence.
 
 import Testing
 @testable import DetectorCore
@@ -338,8 +335,7 @@ func rejectsNonProportionalCalibrationTap() {
 
 @Test("Rejects non-UTF8 inline JSON")
 func rejectsNonUTF8() {
-    // A string with a single invalid surrogate is impossible in Swift String,
-    // so simulate by passing intentionally malformed JSON content instead.
+    // Swift strings cannot hold invalid UTF-8; malformed JSON stands in.
     let bad = "{\"this is not valid JSON"
     do {
         _ = try SceneZones.load(fromJSON: bad)
@@ -378,7 +374,7 @@ func fileLoaderReadsRoundtrip() throws {
 @Test("Footpoint inside motorcycle_zone resolves to that zone alone")
 func footpointInsideMotorcycleZone() throws {
     let zones = try loadValidFixture()
-    // Motorcycle zone is [100,800]-[300,1000]; pick a point well inside.
+    // Motorcycle zone is [100,800]-[300,1000].
     let pt = PixelPoint(x: 200, y: 900)
     let result = zones.zoneMembership(forFootpoint: pt)
     #expect(result == [.motorcycle, .motorcycleBuffer])  // buffer encloses motorcycle in fixture
@@ -387,7 +383,6 @@ func footpointInsideMotorcycleZone() throws {
 @Test("Footpoint outside all polygons returns empty set")
 func footpointOutsideAllZones() throws {
     let zones = try loadValidFixture()
-    // Top-left corner is outside every authored polygon in our fixture.
     let pt = PixelPoint(x: 5, y: 5)
     #expect(zones.zoneMembership(forFootpoint: pt).isEmpty)
 }
@@ -413,7 +408,6 @@ func footpointDrivewayAndGarage() throws {
 
 @Test("Footpoint helper computes bottom-center from a Detection-shaped bbox")
 func footpointFromBbox() {
-    // bbox: x=100, y=200, w=40, h=80 -> footpoint = (120, 280)
     let pt = PixelPoint.footpoint(x: 100, y: 200, width: 40, height: 80)
     #expect(pt.x == 120)
     #expect(pt.y == 280)
@@ -422,8 +416,7 @@ func footpointFromBbox() {
 @Test("Convenience overload for bbox routes through footpoint")
 func zoneMembershipFromBbox() throws {
     let zones = try loadValidFixture()
-    // Person bbox in the curb_bin_zone: x=500 y=900 w=100 h=100 -> footpoint (550, 1000).
-    // curb_bin_zone is [400,950]-[700,1050] so 1000 sits inside.
+    // Footpoint (550, 1000) is inside curb_bin_zone [400,950]-[700,1050].
     let result = zones.zoneMembership(forBbox: 500, y: 900, width: 100, height: 100)
     #expect(result.contains(.curbBin))
 }
@@ -433,7 +426,6 @@ func polygonAccessor() throws {
     let zones = try loadValidFixture()
     let polygon = zones.polygon(for: .driveway)
     #expect(polygon?.count == 4)
-    // Build a partial spec that omits curb_bin_zone to verify nil.
     let partialJSON = """
     {\(validContractFields),"version":1,"camera_id":"x","frame_size":[1920,1080],
      "zones":{"sidewalk_zone":{"polygon":[[0,0],[10,0],[10,10]]}}}
@@ -558,7 +550,7 @@ func envPathBeatsInline() throws {
     try validJSON.write(to: url, atomically: true, encoding: .utf8)
     defer { try? FileManager.default.removeItem(at: url) }
 
-    // Inline JSON with a different camera_id so we can detect which path won.
+    // A different camera_id shows which source won.
     let inlineJSON = validJSON.replacingOccurrences(
         of: "example-camera",
         with: "INLINE-FALLBACK"

@@ -1,11 +1,5 @@
-// CUDAWatchdogTests.swift
-// Unit tests for CUDAWatchdog — Change 1 of the CUDA-700 mitigation.
-//
-// Tests verify:
-//   1. isCUDAFatal returns the matched signal for known CUDA-700 strings.
-//   2. isCUDAFatal returns nil for routine GStreamer disconnect/EOS messages.
-//   3. check() calls onCUDAFatal exactly once on a match.
-//   4. check() does not call onCUDAFatal for routine messages.
+// CUDAWatchdog: which log lines count as a fatal CUDA error, and that check()
+// invokes the exit hook once.
 
 import Testing
 import Logging
@@ -60,9 +54,7 @@ struct CUDAWatchdogTests {
 
     @Test("does not match MyelinGraphContext Error 700 (downstream symptom)")
     func noMatchForMyelinError700() {
-        // Myelin stream-destroy 700 is the *downstream* symptom; we intentionally
-        // do not match it here — we want to catch the root-cause allocation failure,
-        // not the cascade.  This confirms the matcher is tight.
+        // A downstream symptom of the 700; the matcher targets the root cause.
         let msg = "MyelinGraphContext::84 Error 700 destroying stream"
         #expect(CUDAWatchdog.isCUDAFatal(msg) == nil)
     }

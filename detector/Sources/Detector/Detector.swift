@@ -1,23 +1,7 @@
 // Detector.swift
-// Main entry point for the Swift DeepStream object detector.
-//
-// Ties together:
-//   - Unified DeepStream pipeline (GStreamerReader / UnifiedPipelineReader):
-//     one rtspsrc → one nvv4l2decoder → tee → three branches:
-//       • nvinfer + nvtracker (detection, pad-probe driven)
-//       • 320×180 NV12 motion appsink (EWMA motion-diff)
-//       • optional 1080p NV12 SHM appsink
-//   - Pad-probe-driven detection stream (AsyncStream<DetectionFrame>)
-//   - Motion stream (AsyncStream<MotionEvent>), now from the same pipeline
-//   - Detection broadcaster (DetectionBroadcaster)
-//   - Hummingbird HTTP server on :9090 (metrics, health, detections, /api/shm)
-//   - Prometheus metrics (Metrics.swift)
-//   - ShmCaptureRegistry.
-//
-// T-merge: GStreamerReader.startWithReconnect() now returns both the detection
-// stream and the motion stream from a single pipeline. The MotionDiffReaderWrapper
-// is retained for the MOTION_DIFF_ENABLED gate + SHM callback wiring,
-// but no longer owns a separate rtspsrc.
+// Entry point: loads configuration, starts one pipeline reader per stream, and
+// wires its streams to the trigger engine, the scene and image-quality
+// checkers, the SSE/MQTT broadcaster, and the HTTP server on :9090.
 
 import ArgumentParser
 import DetectorCore
@@ -116,18 +100,12 @@ struct Detector: AsyncParsableCommand {
         let vlmClient = VLMClient(baseURL: vlmURL)
         let trackFinalizer = TrackFinalizer(vlmClient: vlmClient)
 
-        // Lightning guard: shared between TriggerEngine (motion suppression) and
-        // DetectionBroadcaster (SSE "global_change" field).  One instance per
-        // process — all cameras share the same guard because IR-cut flips affect
-        // every camera simultaneously on single-camera Jetson setups.  For
-        // multi-camera setups this is conservative: one camera in global-change
-        // suppresses broadcasts on all; revisit when multi-camera is live.
+        // One guard per process, shared by every stream: with several cameras,
+        // a lighting change on one marks frames from all of them.
         let globalChangeGuard = GlobalChangeGuard()
 
-        // one exact-byte ZoneSpec is loaded from the persistent data
-        // volume and shared by audit enrichment, SSE metadata, health, and the
-        // displacement checker. Invalid/missing config is a startup error: a
-        // detector that silently runs against unknown geometry is unsafe.
+        // A missing or invalid ZoneSpec is a startup error rather than a
+        // detector running against unknown geometry.
         let zonesPath = ProcessInfo.processInfo.environment["SCENE_ZONES_PATH"]
             ?? "/data/scene/zones.json"
         let sceneZonesStore = try SceneZonesStore(path: zonesPath)
@@ -158,9 +136,7 @@ struct Detector: AsyncParsableCommand {
             "content_sha256": "\(zoneAck.contentSha256)",
         ])
 
-        // MQTT dual-publish, dark unless DETECTIONS_MQTT=1.
-        // The publisher tees the exact SSE payload string to the mosquitto
-        // broker; the SSE path is untouched either way.
+        // DETECTIONS_MQTT=1 also publishes the SSE payload bytes to MQTT.
         let mqttPublisher: MQTTDetectionsPublisher?
         if let mqttConfig = MQTTDetectionsConfig.fromEnvironment() {
             mqttPublisher = MQTTDetectionsPublisher(config: mqttConfig)
@@ -174,11 +150,8 @@ struct Detector: AsyncParsableCommand {
             logger.info("MQTT detections dual-publish disabled (set DETECTIONS_MQTT=1 to enable)")
         }
 
-        // Tracker-evidence observer, dark unless
-        // TRACKER_EVIDENCE_MODE=observe. In observe mode each frame payload
-        // gains the additive "trackerEvidence" block (SSE and the MQTT tee
-        // alike); the legacy fields — the detections array included — are
-        // byte-identical either way, and no alerting path consumes the block.
+        // TRACKER_EVIDENCE_MODE=observe appends a "trackerEvidence" block to
+        // each payload; the other fields are unchanged.
         let trackerEvidenceMode = try TrackerEvidenceMode(
             environment: ProcessInfo.processInfo.environment
         )
@@ -188,9 +161,8 @@ struct Detector: AsyncParsableCommand {
             logger.info("Tracker-evidence observer disabled (TRACKER_EVIDENCE_MODE=off or unset)")
         }
 
-        // Raw RTP correlation is deliberately internal/dark. Observe mode installs the
-        // legacy-source RTP/AU correlator but adds no SSE/MQTT schema fields;
-        // relay-owned epochs and end-to-end equality remain separate gates.
+        // RAW_RTP_CORRELATION_MODE=observe installs the RTP correlator; it adds
+        // no payload fields of its own.
         let rawRTPCorrelationMode = try RawRTPCorrelationMode(
             environment: ProcessInfo.processInfo.environment
         )
@@ -248,16 +220,11 @@ struct Detector: AsyncParsableCommand {
         await detectorState.setDetectionBroadcaster(broadcaster)
         logger.info("Detection broadcaster created")
 
-        // One publisher task owns connect/reconnect/publish for the process
-        // lifetime; it ends when DetectionBroadcaster.stop() finishes the
-        // frame stream (retained "offline" + disconnect on the way out).
+        // Ends when DetectionBroadcaster.stop() finishes the frame stream.
         let mqttTask = mqttPublisher.map { publisher in
             Task { await publisher.run() }
         }
 
-        // ------------------------------------------------------------------
-        // SHM capture registry.
-        // ------------------------------------------------------------------
         let shmRegistry = ShmCaptureRegistry(
             snapshotPath: shmRegistryPath(),
             captureDir: Constants.shmRingOutputDir,
@@ -291,9 +258,6 @@ struct Detector: AsyncParsableCommand {
 
         logger.info("HTTP server starting on port \(port)")
 
-        // ------------------------------------------------------------------
-        // TTL sweeper.
-        // ------------------------------------------------------------------
         let sweeperLogger = logger
         let sweeperTask = Task {
             while !Task.isCancelled {
@@ -335,11 +299,8 @@ struct Detector: AsyncParsableCommand {
 
         sweeperTask.cancel()
         await shmRegistry.flushSnapshot()
-        // The stream detection loop's broadcaster.stop() already finished the
-        // MQTT frame stream (publisher drains → retained "offline" →
-        // disconnect). Cancel too: a publisher stuck in its connect-retry
-        // backoff (broker never reachable) never observes the stream end, and
-        // the LWT covers the offline signal in that case anyway.
+        // broadcaster.stop() already ended the frame stream. Cancel as well:
+        // a publisher stuck in connect-retry backoff never sees the stream end.
         if let mqttTask {
             mqttTask.cancel()
             _ = await mqttTask.value
@@ -404,7 +365,6 @@ private func runStreamDetectionLoop(
 
     let fpsWindow = Mutex(FPSWindow())
 
-    // T-merge: one reader owns the single pipeline for all branches.
     let reader = GStreamerReader(
         stream: stream,
         trackerEvidenceMode: trackerEvidenceMode,
@@ -415,20 +375,14 @@ private func runStreamDetectionLoop(
     logger.info("Starting DeepStream unified detection loop (with reconnect)")
 
     do {
-        // MotionDiffReaderWrapper is now a thin shim that delegates SHM capture
-        // callbacks to the same underlying reader. The motion stream comes from
-        // reader.startWithReconnect() below.
-        //
-        // MOTION_DIFF_ENABLED gates this legacy SHM callback shim. The
-        // motion stream itself is always consumed by TriggerEngine so the
-        // GlobalChangeGuard remains active. Production clips come from MediaMTX.
+        // MOTION_DIFF_ENABLED gates only the SHM capture callbacks. The motion
+        // stream always feeds TriggerEngine, which drives GlobalChangeGuard.
         let motionWrapper = MotionDiffReaderWrapper.makeIfEnabled(stream: stream, reader: reader)
         var shmCaptureStart: (@Sendable (String, UInt64) -> Bool)? = nil
         var shmCaptureFinalize: (@Sendable () -> String?)? = nil
         if let mw = motionWrapper {
             let shmCallbacks = await mw.makeShmCallbacks()
-            // wrap the raw start callback to register each capture in
-            // the lifetime registry.
+            // Register each started capture for TTL cleanup.
             if let rawStart = shmCallbacks.start {
                 let outDir = Constants.shmRingOutputDir
                 shmCaptureStart = { uuidStr, startNs in
@@ -455,17 +409,12 @@ private func runStreamDetectionLoop(
         await auditLog.open()
         await auditLog.startHeartbeat()
 
-        // T-merge: start the unified pipeline to get both streams simultaneously.
-        //
-        // onTeardown wiring: we need to call triggerEngine.clearTrackState() on
-        // each reconnect, but TriggerEngine doesn't exist yet. We use a Mutex-
-        // protected optional closure that is set to the real callback right after
-        // the engine is created. The reconnect loop fires the teardown asynchronously
-        // via Task.sleep(500ms) before each rebuild, so the ~microsecond window
-        // between startWithReconnect returning and the teardown being set is safe
-        // in practice (the pipeline would need to fail and rebuild within that
-        // window, which cannot happen — the first reconnect takes at least 2 s of
-        // backoff sleep).
+        // The engine needs the motion stream, which exists only once the
+        // pipeline has started, so the teardown hook is filled in afterwards.
+        // The reader's bus loop is already running by then, and nothing orders
+        // its first teardown against the assignment below. A teardown that
+        // runs first skips clearTrackState(); the engine has not started
+        // run() at that point and holds no track state.
         let teardownCallback = Mutex<(@Sendable () async -> Void)?>(nil)
         let (detectionStream, motionStream, sceneLumaStream, imageQualityLumaStream) = try await reader.startWithReconnect(
             fpsGauge: fps,
@@ -477,7 +426,6 @@ private func runStreamDetectionLoop(
                 }
             },
             onTeardown: {
-                // Read and call the stored teardown callback (set after engine construction).
                 let fn = teardownCallback.withLock { $0 }
                 if let fn { await fn() }
             }
@@ -494,7 +442,6 @@ private func runStreamDetectionLoop(
             globalChangeGuard: globalChangeGuard
         )
 
-        // Wire the teardown callback now that the engine exists.
         teardownCallback.withLock { $0 = { await triggerEngine.clearTrackState() } }
 
         let triggerRunTask = Task { await triggerEngine.run() }
@@ -552,10 +499,8 @@ private func runStreamDetectionLoop(
             }
         }
 
-        // Detection loop: sole consumer of detectionStream.
-        // The loop runs for the lifetime of the process; the reconnect logic
-        // inside GStreamerReader rebuilds the pipeline without finishing this
-        // AsyncStream, so the for-await loop never exits on a reconnect.
+        // Sole consumer of detectionStream. Reconnects do not finish the
+        // stream, so this loop ends only at shutdown.
         for await frame in detectionStream {
             await detectorState.recordFrame(stream: stream.name)
             triggerDetectionsCont.yield(frame)

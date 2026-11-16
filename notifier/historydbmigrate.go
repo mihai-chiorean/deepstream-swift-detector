@@ -17,23 +17,17 @@ import (
 )
 
 // historyMigratedSuffix marks the frozen legacy log after a successful import.
-// The file is retained through Stage 3 as the rollback artifact: renaming it
-// back to events.jsonl restores the pre-flip history under the old image.
+// The file is kept as the rollback artifact: renaming it back to events.jsonl
+// restores the JSONL history.
 const historyMigratedSuffix = ".migrated"
 
-// importLegacyJSONL stream-imports the legacy JSONL log, reusing scanHistory
-// and foldByID one last time: every parseable record becomes a journal row
-// tagged source=import (in file order), and the folded view is materialized
-// into events rows whose `at` is the ORIGINAL record's time and whose
-// updated_at is the monotonic maximum contributing amendment time.
+// importLegacyJSONL imports the JSONL log via scanHistory and foldByID: each
+// parseable record becomes a journal row (source=import, file order) and the
+// fold becomes events rows with the original `at`.
 //
-// Idempotence and crash safety: the import runs only while the events table is
-// EMPTY and the legacy file exists, all inserts land in ONE transaction, and
-// the source file is renamed to events.jsonl.migrated only AFTER a successful
-// commit — so a crash at any point either retries cleanly at next boot or has
-// already frozen the source. The import is read-only with respect to the
-// source until that rename. It runs from the constructor, before the listener
-// starts.
+// It runs only while the events table is empty, in one transaction, and
+// renames the source to events.jsonl.migrated only after commit, so a crash
+// either retries at next boot or has already finished.
 func (s *sqliteEventStore) importLegacyJSONL(jsonlPath string) error {
 	if _, err := os.Stat(jsonlPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -159,13 +153,9 @@ func (s *sqliteEventStore) importLegacyJSONL(jsonlPath string) error {
 	return nil
 }
 
-// exportHistoryJSONL (-export-jsonl) re-emits the durable history as JSONL for
-// the rollback story: the amendments journal — every original and
-// every correction, imports included, in seq order — IS the append-a-correction
-// stream the JSONL store served, so its payload column replayed line-by-line
-// reconstructs an events.jsonl the previous image can fold. Refuses to
-// overwrite an existing output file (fail-safe against clobbering a restored
-// log), and writes temp+rename so a partial export never masquerades as
+// exportHistoryJSONL (-export-jsonl) replays the amendments journal in seq
+// order as JSONL, which the JSONL store can fold. It refuses to overwrite an
+// existing file and writes temp+rename so a partial export never looks
 // complete.
 func exportHistoryJSONL(dbPath, outPath string, log *slog.Logger) error {
 	if _, err := os.Stat(outPath); err == nil {
@@ -229,16 +219,11 @@ func exportHistoryJSONL(dbPath, outPath string, log *slog.Logger) error {
 	return nil
 }
 
-// importLostAlertSpill (-import-lost-alerts) is the operator-side half of the
-// emergency shutdown spill: with the notifier STOPPED, it re-applies every
-// record in <db>.lost-alerts.jsonl through the normal journal+fold path in one
-// transaction, then renames the spill to .recovered.<unix>. Deduplication is
-// the fold itself: records are keyed by event_id and the metadata overlay is
-// idempotent, so re-importing a record that later reached the database anyway
-// only adds a journal row (tagged source=import) — the folded view is
-// unchanged. Refuses nothing on missing spill (a no-op success), and fails
-// closed on any parse or apply error so the spill file is never renamed away
-// from a partial recovery.
+// importLostAlertSpill (-import-lost-alerts), run with the notifier stopped,
+// re-applies <db>.lost-alerts.jsonl through the normal journal+fold path in one
+// transaction, then renames the spill to .recovered.<unix>. The fold is
+// idempotent, so a record that also reached the database only adds a journal
+// row. A missing spill is a no-op; any error leaves the spill in place.
 func importLostAlertSpill(dbPath string, log *slog.Logger) error {
 	spill := dbPath + historyLostAlertsSuffix
 	f, err := os.Open(spill)

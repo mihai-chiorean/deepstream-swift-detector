@@ -1,10 +1,7 @@
 // TriggerEngineTests.swift
-// Tests for TriggerEngine — correlation, persistence, fallback, audit log,
-// track-state clear on reconnect, and per-kind debounce cooldown.
-//
-// Uses Swift Testing (swift-tools-version 6.2 enables it automatically).
-// All tests drive synthetic AsyncStream inputs and collect trigger output.
-//
+// Correlation, persistence, unexplained motion, audit log, track-state reset
+// and debounce, driven through synthetic input streams.
+
 import Testing
 @testable import DetectorCore
 
@@ -17,6 +14,29 @@ import Foundation
 #endif
 
 // MARK: - Helpers
+
+extension TriggerEngine {
+    /// Waits until `count` detection frames have been ingested. run() drains
+    /// detections and motion concurrently, so a test that needs frames to land
+    /// before a motion event must wait here before yielding the event.
+    nonisolated func waitForIngestedFrames(_ count: Int) async {
+        while await ingestedFrameCount < count {
+            await Task.yield()
+        }
+    }
+}
+
+/// Test clock for TriggerEngine.setClock(_:).
+private final class ManualClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64
+
+    init(ns: UInt64) { value = ns }
+
+    var ns: UInt64 { lock.withLock { value } }
+
+    func advance(by delta: UInt64) { lock.withLock { value += delta } }
+}
 
 /// Build a person Detection at (x, y, w, h) with the given trackId.
 private func personDetection(
@@ -74,8 +94,8 @@ private func makeFrame(_ dets: [Detection]) -> DetectionFrame {
     return DetectionFrame(detections: dets, frameLatencyNs: 0, timing: timing)
 }
 
-/// Run the engine with synthetic inputs and collect all triggers until both
-/// streams finish.
+/// Feeds all frames, waits for them to be ingested, then feeds the motion
+/// events. Returns every trigger emitted before both streams finish.
 private func runEngine(
     detectionFrames: [[Detection]],
     motionEvents: [MotionEvent],
@@ -94,28 +114,22 @@ private func runEngine(
         auditLog: log
     )
 
-    // Capture the trigger stream before starting engine.run() to avoid
-    // a race where triggers fire before we start consuming.
     let triggerStream = await engine.triggers
+    let runner = Task { await engine.run() }
 
-    // Feed inputs and close streams in a sibling task so the current task
-    // can consume the trigger stream.
     let feeder = Task {
         for dets in detectionFrames {
             detCont.yield(makeFrame(dets))
         }
+        await engine.waitForIngestedFrames(detectionFrames.count)
         for event in motionEvents {
             motCont.yield(event)
         }
-        // Close both streams — engine.run() exits when both are done.
         detCont.finish()
         motCont.finish()
     }
 
-    // Run the engine in a sibling task.
-    let runner = Task { await engine.run() }
-
-    // Collect all triggers from the stream. The stream finishes when engine.run() exits.
+    // `triggers` finishes when run() returns.
     var collected: [Trigger] = []
     for await t in triggerStream {
         collected.append(t)
@@ -207,7 +221,7 @@ struct TriggerEngineTests {
         #expect(!suspect.contains(Zone.motorcycle.rawValue))
     }
 
-    // MARK: 3.1 — Correlated trigger fires after ≥ minTrackFrames (5) frames
+    // MARK: Correlation and persistence
 
     @Test("correlated person trigger fires after track persistence satisfied (8 frames)")
     func correlatedPersonAfterPersistence() async {
@@ -224,8 +238,6 @@ struct TriggerEngineTests {
         }
         #expect(!correlated.isEmpty, "Expected a .correlated(class: person) trigger")
     }
-
-    // MARK: 3.1b — Track ID 0 is a real tracker ID (NvDCF IDs start at 0)
 
     @Test("correlated trigger fires for track ID 0 — the first track of a process lifetime")
     func correlatedFiresForTrackIdZero() async {
@@ -245,8 +257,6 @@ struct TriggerEngineTests {
         )
     }
 
-    // MARK: 3.2 — Emission floor: only 3 frames → no trigger (never reaches fire())
-
     @Test("correlated trigger suppressed when persistence < minTrackFrames (emission floor)")
     func correlatedSuppressedBelowPersistenceThreshold() async {
         let det = personDetection(x: 100, y: 100, w: 80, h: 120, trackId: 7)
@@ -262,7 +272,7 @@ struct TriggerEngineTests {
         #expect(correlated.isEmpty, "Expected no correlated trigger with only 3 frames")
     }
 
-    // MARK: 3.3 — Unexplained motion: large blob, no YOLO
+    // MARK: Unexplained motion
 
     @Test("large unexplained motion fires when no YOLO correlate exists")
     func unexplainedMotionNoYolo() async {
@@ -280,11 +290,8 @@ struct TriggerEngineTests {
         #expect(!unexplained.isEmpty, "Expected .unexplainedMotion trigger for large blob")
     }
 
-    // MARK: Small, spatially distant motion — no trigger
-
     @Test("small pedestrian with no spatial overlap produces no trigger")
     func smallPedestrianNoTrigger() async {
-        // Person box at far right; motion blob at far left, small area.
         let det = personDetection(x: 1700, y: 400, w: 40, h: 80, trackId: 3)
         let frames = Array(repeating: [det], count: 8)
         let motion = motionEvent(x: 10, y: 10, w: 30, h: 30, areaPx: 300)
@@ -304,7 +311,7 @@ struct TriggerEngineTests {
         #expect(unexplained.isEmpty, "Expected no unexplained trigger for small area")
     }
 
-    // MARK: 3.5 — Audit log JSONL schema validation
+    // MARK: Audit log
 
     @Test("audit log JSONL output matches documented schema")
     func auditLogSchema() async {
@@ -323,7 +330,6 @@ struct TriggerEngineTests {
 
         guard let content = try? String(contentsOfFile: tmpPath, encoding: .utf8),
               !content.isEmpty else {
-            // No triggers fired (e.g. test timing); not a schema failure.
             return
         }
 
@@ -349,7 +355,7 @@ struct TriggerEngineTests {
         }
     }
 
-    // MARK: Part 2 — clearTrackState prevents false-positive on reused track IDs
+    // MARK: Reconnect
 
     @Test("clearTrackState: new track 5 does not immediately trigger after state reset")
     func clearTrackStateBlocksFalsePositive() async {
@@ -365,45 +371,40 @@ struct TriggerEngineTests {
             auditLog: log
         )
         let triggerStream = await engine.triggers
+        var triggerIterator = triggerStream.makeAsyncIterator()
+        let runner = Task { await engine.run() }
 
-        // Phase 1: build track 5 past the persistence threshold, fire a trigger.
+        // First cycle: track 5 passes the persistence floor and fires.
         let det5 = personDetection(x: 100, y: 100, w: 80, h: 120, trackId: 5)
         for _ in 0..<8 {
             detCont.yield(makeFrame([det5]))
         }
+        await engine.waitForIngestedFrames(8)
         motCont.yield(motionEvent(x: 90, y: 90, w: 100, h: 140, areaPx: 1000))
+        let first = await triggerIterator.next()
+        #expect(first != nil, "first cycle must fire before the reset")
 
-        // Let the engine process the first batch.
-        try? await Task.sleep(nanoseconds: 10_000_000)
-
-        // Phase 2: simulate reconnect — clear state.
         await engine.clearTrackState()
 
-        // Phase 3: new cycle — track 5 appears again (different object) with < minTrackFrames.
-        // Only 2 frames — persistence not re-established.
+        // Second cycle: the tracker reuses ID 5 for a different object, seen
+        // in fewer than minTrackFrames frames.
         let det5new = personDetection(x: 200, y: 200, w: 80, h: 120, trackId: 5)
         for _ in 0..<2 {
             detCont.yield(makeFrame([det5new]))
         }
-        // Motion event that would spatially correlate with the new track 5.
+        await engine.waitForIngestedFrames(10)
         motCont.yield(motionEvent(x: 190, y: 190, w: 100, h: 140, areaPx: 1000))
-
-        // Let the engine process, then close.
-        try? await Task.sleep(nanoseconds: 10_000_000)
         detCont.finish()
         motCont.finish()
 
-        let runner = Task { await engine.run() }
-        var allTriggers: [Trigger] = []
-        for await t in triggerStream {
-            allTriggers.append(t)
+        var afterClear: [Trigger] = []
+        while let t = await triggerIterator.next() {
+            afterClear.append(t)
         }
         await runner.value
         await log.close()
 
-        // After clearTrackState, the new cycle's track 5 starts fresh.
-        // With only 2 frames it must not produce a .correlated trigger.
-        let correlatedAfterClear = allTriggers.dropFirst().filter {
+        let correlatedAfterClear = afterClear.filter {
             if case .correlated = $0.kind { return true }
             return false
         }
@@ -413,17 +414,11 @@ struct TriggerEngineTests {
         )
     }
 
-    // MARK: Epic 9 — Debounce tests
+    // MARK: Debounce
 
-    /// Drives the engine directly with pre-timestamped MotionEvents so we can
-    /// control the inter-event spacing precisely without relying on wall clock.
-    ///
-    /// Strategy: set event timestamps > 2 s apart so no motion-ring eviction
-    /// interferes, and large enough area to trigger .unexplainedMotion on every
-    /// motion event (no YOLO frames fed).
+    /// Large blobs and no frames, so every event qualifies as .unexplainedMotion.
     @Test("debounce: only first of a rapid burst is yielded to trigger stream")
     func debounceFirstTriggerPassesThroughRestSuppressed() async {
-        // Three unexplainedMotion events 200 ms apart (well within 500 ms default cooldown).
         let baseT = Double(currentWallSec())
         let events = [
             motionEventAt(t: baseT + 0.000),
@@ -437,7 +432,6 @@ struct TriggerEngineTests {
             if case .unexplainedMotion = $0.kind { return true }
             return false
         }
-        // Only the first event should pass the cooldown; the other two are suppressed.
         #expect(
             unexplained.count == 1,
             "Expected exactly 1 .unexplainedMotion trigger; got \(unexplained.count)"
@@ -446,16 +440,37 @@ struct TriggerEngineTests {
 
     @Test("debounce: trigger after cooldown window has elapsed is emitted")
     func debounceAllowsAfterCooldownExpires() async {
-        // Two events 600 ms apart (> 500 ms debounce). Both clear the gate.
+        // The cooldown is measured on the engine clock at emission time, not
+        // on the event timestamps, so the test drives the clock directly.
         let baseT = Double(currentWallSec())
-        let events = [
-            motionEventAt(t: baseT + 0.000),
-            motionEventAt(t: baseT + 0.600),
-        ]
+        let clock = ManualClock(ns: UInt64(baseT) * 1_000_000_000)
+        let (detStream, detCont) = AsyncStream<DetectionFrame>.makeStream()
+        let (motStream, motCont) = AsyncStream<MotionEvent>.makeStream()
+        let log = TriggerAuditLog(path: "/dev/null")
+        await log.open()
 
-        let triggers = await runEngine(detectionFrames: [], motionEvents: events)
+        let engine = TriggerEngine(detections: detStream, motion: motStream, auditLog: log)
+        await engine.setClock { clock.ns }
+        var triggerIterator = await engine.triggers.makeAsyncIterator()
+        let runner = Task { await engine.run() }
 
-        let unexplained = triggers.filter {
+        motCont.yield(motionEventAt(t: baseT))
+        let first = await triggerIterator.next()
+
+        let cooldown = Constants.cooldownUnexplainedMotionNs
+        clock.advance(by: cooldown)
+        motCont.yield(motionEventAt(t: baseT + Double(cooldown) / 1e9))
+        detCont.finish()
+        motCont.finish()
+
+        var rest: [Trigger] = []
+        while let t = await triggerIterator.next() {
+            rest.append(t)
+        }
+        await runner.value
+        await log.close()
+
+        let unexplained = ([first].compactMap { $0 } + rest).filter {
             if case .unexplainedMotion = $0.kind { return true }
             return false
         }
@@ -467,8 +482,7 @@ struct TriggerEngineTests {
 
     @Test("debounce: different kinds do not suppress each other")
     func debounceDifferentKindsIndependent() async {
-        // One unexplainedMotion + one correlated(person) 100 ms later.
-        // Different kinds → each should pass its own cooldown independently.
+        // An .unexplainedMotion followed by a .correlated within its cooldown.
         let (detStream, detCont) = AsyncStream<DetectionFrame>.makeStream()
         let (motStream, motCont) = AsyncStream<MotionEvent>.makeStream()
 
@@ -481,28 +495,25 @@ struct TriggerEngineTests {
             auditLog: log
         )
         let triggerStream = await engine.triggers
+        let runner = Task { await engine.run() }
 
         let baseT = Double(currentWallSec())
 
-        // Feed 8 frames for track 10 so both the emission floor (5) and the
-        // The track persistence threshold is satisfied.
         let det10 = personDetection(x: 100, y: 100, w: 80, h: 120, trackId: 10)
         for _ in 0..<8 {
             detCont.yield(makeFrame([det10]))
         }
+        await engine.waitForIngestedFrames(8)
 
-        // Motion 1: large blob far from any YOLO box → unexplainedMotion.
+        // Far from the box: .unexplainedMotion.
         motCont.yield(motionEventAt(t: baseT + 0.000, x: 800, y: 800, w: 300, h: 250, areaPx: 6000))
 
-        // Motion 2: blob overlapping track 10 box → correlated(person).
-        // 100 ms later — within unexplainedMotion cooldown but a different kind.
+        // Overlaps the box: .correlated(person).
         motCont.yield(motionEventAt(t: baseT + 0.100, x: 90, y: 90, w: 100, h: 140, areaPx: 6000))
 
-        try? await Task.sleep(nanoseconds: 30_000_000)
         detCont.finish()
         motCont.finish()
 
-        let runner = Task { await engine.run() }
         var allTriggers: [Trigger] = []
         for await t in triggerStream {
             allTriggers.append(t)
@@ -519,9 +530,6 @@ struct TriggerEngineTests {
             return false
         }
 
-        // unexplainedMotion should have fired at least once (first motion event).
-        // correlated(person) should have fired at least once (second motion event,
-        // different kind — not suppressed by unexplainedMotion cooldown).
         #expect(!unexplained.isEmpty, "Expected at least one .unexplainedMotion trigger")
         #expect(!correlated.isEmpty,  "Expected at least one .correlated trigger (different kind, not suppressed)")
     }
@@ -529,7 +537,6 @@ struct TriggerEngineTests {
     @Test("debounce: same kind on rapid repeat yields exactly 1 trigger")
     func debounceYieldsOncePerBurst() async {
         let baseT = Double(currentWallSec())
-        // Five events 100 ms apart — all within 500 ms cooldown of the first.
         let events = (0..<5).map { i in
             motionEventAt(t: baseT + Double(i) * 0.100)
         }

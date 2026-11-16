@@ -1,16 +1,5 @@
-// ShmCaptureRegistryTests.swift — unit tests.
-//
-// Covers:
-//   - register + snapshot round-trip
-//   - markDone on a registered uuid (file deleted, entry removed)
-//   - markDone on unknown uuid (.notFound thrown)
-//   - sweepExpired (stale removed, live kept)
-//   - snapshot/restore round-trip (entries survive process boundary)
-//   - cold-start reconcile (files on disk get adopted with mtime)
-//
-// All tests touch real /tmp paths so the actor's open/unlink/rename code
-// is exercised. Each test uses a fresh `UUID()`-named subdir so concurrent
-// `swift test` runs don't collide.
+// ShmCaptureRegistry against real files under /tmp, one fresh directory per
+// test.
 
 @testable import DetectorCore
 
@@ -27,8 +16,6 @@ import Testing
 #else
     internal import Foundation
 #endif
-
-// MARK: - Helpers
 
 /// Build a fresh capture-dir + snapshot-path pair under /tmp. The dir
 /// exists; the snapshot file does not.
@@ -52,8 +39,6 @@ private struct TempLayout {
         try? FileManager.default.removeItem(atPath: root)
     }
 
-    /// Create a fake capture file with the given UUID name and content.
-    /// Returns the full path.
     @discardableResult
     func touchCaptureFile(uuid: UUID, bytes: Int = 16) -> String {
         let p = "\(captureDir)/sev-frames-\(uuid.uuidString).bin"
@@ -72,8 +57,6 @@ private func nowMonotonicNs() -> UInt64 {
     clock_gettime(CLOCK_MONOTONIC, &ts)
     return UInt64(ts.tv_sec) * 1_000_000_000 + UInt64(ts.tv_nsec)
 }
-
-// MARK: - Suite
 
 @Suite("ShmCaptureRegistry")
 struct ShmCaptureRegistryTests {
@@ -163,10 +146,8 @@ struct ShmCaptureRegistryTests {
         let uuid = UUID()
         let path = layout.touchCaptureFile(uuid: uuid)
         await registry.register(uuid: uuid, path: path, createdNs: 1_000)
-        // Yank the file out from under the registry — simulates an
-        // operator-rm or a Tier-1 watchdog deleting it first.
+        // Something else deleted the file first; markDone still drops the entry.
         unlink(path)
-        // markDone must still succeed and drop the entry.
         try await registry.markDone(uuid: uuid)
         let snap = await registry.snapshot()
         #expect(snap.isEmpty)
@@ -185,7 +166,6 @@ struct ShmCaptureRegistryTests {
             snapshotIntervalNs: UInt64.max
         )
 
-        // Synthetic clock: nowNs is fixed, two entries are "live" and "stale".
         let nowNs: UInt64 = 100_000_000_000
         let ttlNs: UInt64 = 30_000_000_000  // 30 s
         let staleUUID = UUID()
@@ -235,7 +215,6 @@ struct ShmCaptureRegistryTests {
         let layout = TempLayout.make()
         defer { layout.cleanup() }
 
-        // First registry: register two entries, force-flush.
         let u1 = UUID()
         let u2 = UUID()
         let p1 = layout.touchCaptureFile(uuid: u1)
@@ -252,11 +231,9 @@ struct ShmCaptureRegistryTests {
             await r.flushSnapshot()
         }
 
-        // Snapshot must exist on disk.
         #expect(FileManager.default.fileExists(atPath: layout.snapshotPath))
 
-        // Second registry restores from disk and reconciles. Both files
-        // still exist, so both entries should be present.
+        // A second registry restores from disk and keeps both entries.
         let r2 = ShmCaptureRegistry(
             snapshotPath: layout.snapshotPath,
             captureDir: layout.captureDir,
@@ -289,7 +266,7 @@ struct ShmCaptureRegistryTests {
             await r.flushSnapshot()
         }
 
-        // Operator rm's one of the files between processes.
+        // One file disappears between processes.
         unlink(p2)
 
         let r2 = ShmCaptureRegistry(
@@ -310,7 +287,7 @@ struct ShmCaptureRegistryTests {
         let layout = TempLayout.make()
         defer { layout.cleanup() }
 
-        // No snapshot, but a file exists on disk (left over from a crash).
+        // No snapshot, but a file left over from a crash.
         let orphan = UUID()
         let orphanPath = layout.touchCaptureFile(uuid: orphan)
         #expect(layout.fileExists(orphanPath))
@@ -325,7 +302,7 @@ struct ShmCaptureRegistryTests {
         #expect(snap.count == 1)
         #expect(snap.first?.uuid == orphan)
         #expect(snap.first?.path == orphanPath)
-        // createdNs is derived from mtime → must be ≤ now and > 0.
+        // createdNs comes from the file mtime.
         #expect((snap.first?.createdNs ?? 0) > 0)
         #expect((snap.first?.createdNs ?? UInt64.max) <= nowMonotonicNs())
     }
@@ -335,13 +312,11 @@ struct ShmCaptureRegistryTests {
         let layout = TempLayout.make()
         defer { layout.cleanup() }
 
-        // Drop two distractor files in the capture dir.
         let stray1 = "\(layout.captureDir)/random-file.bin"
         let stray2 = "\(layout.captureDir)/sev-frames-not-a-uuid.bin"
         try? Data("noise".utf8).write(to: URL(fileURLWithPath: stray1))
         try? Data("noise".utf8).write(to: URL(fileURLWithPath: stray2))
 
-        // Plus one legit capture.
         let good = UUID()
         _ = layout.touchCaptureFile(uuid: good)
 

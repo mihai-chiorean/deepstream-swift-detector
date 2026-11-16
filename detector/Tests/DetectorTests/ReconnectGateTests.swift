@@ -1,18 +1,5 @@
-// ReconnectGateTests.swift
-// Unit tests for ReconnectGate and ReconnectDebounce — Change 2 of the
-// CUDA-700 mitigation.
-//
-// Tests verify:
-//   Debounce:
-//     1. waitForDebounce(floorSeconds:) returns immediately with no prior reconnect.
-//     2. waitForDebounce(floorSeconds:) returns immediately when floor has elapsed.
-//     3. waitForDebounce(floorSeconds:) sleeps when called within the debounce window.
-//
-//   Gate:
-//     4. A single acquire/release round-trip completes without waiting.
-//     5. A second acquire() waits until release() is called by the first holder.
-//     6. Only one branch holds the lock at a time (serialisation invariant).
-//     7. Gate is reusable across multiple acquire/release cycles.
+// ReconnectDebounce (minimum spacing between rebuilds) and ReconnectGate
+// (one pipeline rebuild at a time, FIFO).
 
 import Testing
 import DetectorCore
@@ -23,15 +10,11 @@ import DetectorCore
     import Musl
 #endif
 
-// MARK: - Wall-clock helper
-
 private func monotonicMs() -> UInt64 {
     var ts = timespec()
     clock_gettime(CLOCK_MONOTONIC, &ts)
     return UInt64(ts.tv_sec) * 1_000 + UInt64(ts.tv_nsec) / 1_000_000
 }
-
-// MARK: - ReconnectDebounce Tests
 
 @Suite("ReconnectDebounce")
 struct ReconnectDebounceTests {
@@ -42,7 +25,6 @@ struct ReconnectDebounceTests {
         let before = monotonicMs()
         await debounce.waitForDebounce(floorSeconds: 5)
         let elapsed = monotonicMs() - before
-        // Should be essentially instant — allow 100 ms for scheduler jitter.
         #expect(elapsed < 100, "Expected < 100 ms but got \(elapsed) ms")
     }
 
@@ -61,10 +43,8 @@ struct ReconnectDebounceTests {
         let debounce = ReconnectDebounce(label: "test-elapsed")
         debounce.markReconnect()
 
-        // Sleep longer than the test floor (200 ms) before checking.
-        try? await Task.sleep(nanoseconds: 250_000_000)  // 250 ms
+        try? await Task.sleep(nanoseconds: 250_000_000)
 
-        // Floor is 0.1 s; 250 ms have already elapsed → should return immediately.
         let before = monotonicMs()
         await debounce.waitForDebounce(floorSeconds: 0)
         let elapsed = monotonicMs() - before
@@ -75,13 +55,10 @@ struct ReconnectDebounceTests {
     func sleepsToEnforceFloor() async {
         let debounce = ReconnectDebounce(label: "test-sleep")
         debounce.markReconnect()
-        // Use a 1-second floor so the test finishes in ~1 s.
         let before = monotonicMs()
         await debounce.waitForDebounce(floorSeconds: 1)
         let elapsed = monotonicMs() - before
-        // Must have waited at least ~900 ms (allowing 100 ms scheduler slop).
         #expect(elapsed >= 900, "Expected ≥ 900 ms sleep but got \(elapsed) ms")
-        // Must not have waited unreasonably long.
         #expect(elapsed < 3_000, "Expected < 3000 ms but got \(elapsed) ms")
     }
 
@@ -90,13 +67,9 @@ struct ReconnectDebounceTests {
         let debounce = ReconnectDebounce(label: "test-subsequent")
         debounce.markReconnect()
 
-        // First call: sleeps ~200 ms (floor = 0.2 s).
-        await debounce.waitForDebounce(floorSeconds: 0)  // floor 0 — instant
-
-        // Mark a new reconnect.
+        await debounce.waitForDebounce(floorSeconds: 0)
         debounce.markReconnect()
 
-        // Immediately check again with floor 0 — should return instantly.
         let before = monotonicMs()
         await debounce.waitForDebounce(floorSeconds: 0)
         let elapsed = monotonicMs() - before
@@ -104,12 +77,9 @@ struct ReconnectDebounceTests {
     }
 }
 
-// MARK: - ReconnectGate Tests
-
 @Suite("ReconnectGate")
 struct ReconnectGateTests {
 
-    /// Each test uses a fresh ReconnectGate to avoid shared-singleton state.
     private func freshGate() -> ReconnectGate { ReconnectGate() }
 
     @Test("single acquire/release round-trip completes without waiting")
@@ -126,10 +96,8 @@ struct ReconnectGateTests {
     func secondAcquireWaitsForRelease() async {
         let gate = freshGate()
 
-        // Acquirer 1 holds the lock.
         await gate.acquire()
 
-        // Acquirer 2 starts waiting concurrently.
         let acquirer2 = Task {
             let t0 = monotonicMs()
             await gate.acquire()
@@ -138,14 +106,10 @@ struct ReconnectGateTests {
             return waited
         }
 
-        // Give acquirer 2 time to enqueue (50 ms).
         try? await Task.sleep(nanoseconds: 50_000_000)
-
-        // Release lock 1 — unblocks acquirer 2.
         await gate.release()
 
         let waited2 = await acquirer2.value
-        // Acquirer 2 must have waited ≥ ~30 ms (we slept 50 ms before releasing).
         #expect(waited2 >= 30, "Acquirer 2 should have waited ≥ 30 ms but waited \(waited2) ms")
     }
 
@@ -165,14 +129,12 @@ struct ReconnectGateTests {
         }
         let counter = Counter()
 
-        // Run two concurrent "branches", each acquiring the gate, recording
-        // concurrency, sleeping briefly to simulate a rebuild, then releasing.
+        // Two branches each hold the gate across a simulated 20 ms rebuild.
         await withTaskGroup(of: Void.self) { group in
             for _ in 0 ..< 2 {
                 group.addTask {
                     await gate.acquire()
                     await counter.enter()
-                    // Simulate a short rebuild (20 ms).
                     try? await Task.sleep(nanoseconds: 20_000_000)
                     await counter.exit()
                     await gate.release()
@@ -191,7 +153,6 @@ struct ReconnectGateTests {
             await gate.acquire()
             await gate.release()
         }
-        // Reaching here without deadlock confirms the gate is correctly reusable.
         #expect(Bool(true))
     }
 
@@ -199,10 +160,8 @@ struct ReconnectGateTests {
     func fifoBehavior() async {
         let gate = freshGate()
 
-        // Holder: acquires the lock immediately.
         await gate.acquire()
 
-        // Three waiters enqueue concurrently (in approximate order W1, W2, W3).
         actor OrderTracker {
             var order: [Int] = []
             func record(_ n: Int) { order.append(n) }
@@ -214,7 +173,7 @@ struct ReconnectGateTests {
             await tracker.record(1)
             await gate.release()
         }
-        // Small sleep so tasks enqueue in order.
+        // The sleeps stagger enqueue order; they are not a hard guarantee.
         try? await Task.sleep(nanoseconds: 5_000_000)
         let w2 = Task {
             await gate.acquire()
@@ -228,10 +187,8 @@ struct ReconnectGateTests {
             await gate.release()
         }
 
-        // Give them time to enqueue.
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        // Release the holder — should unblock w1, then w2, then w3.
         await gate.release()
 
         _ = await (w1.value, w2.value, w3.value)

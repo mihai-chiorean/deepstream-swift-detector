@@ -1,38 +1,20 @@
 // feedloss.go — feed-loss gating for the dwell machines.
 //
-// Problem (overnight false-alarm storm, 2026-07-23): the bike dwell machine
-// cannot tell "the bike left" from "the camera feed died". When the detector's
-// SSE stops delivering frames — the camera's WiFi flapping, go2rtc losing its
-// upstream, the detector wedging — the machines stop receiving Update calls.
-// The bike machine's absence clock (absentSince) keeps accruing wall-clock time,
-// so the NEXT Update after the gap (or a decayed indicator) trips
-// DwellBeforeGone and fires a spurious BIKE_GONE. Overnight, a WiFi flap cycled
-// the feed 17× → one false BIKE_GONE push per cycle.
+// The bike machine cannot tell "the bike left" from "the feed died": its
+// absence clock keeps running while no frames arrive, so the first Update after
+// a gap can fire a false BIKE_GONE. If no frame arrives for FeedDownAfter, or
+// the connection drops, the watcher enters FEED_DOWN:
 //
-// Fix: watch the SSE frame flow. If no frame arrives for FeedDownAfter (default
-// 30s) — or the SSE connection drops entirely — enter FEED_DOWN:
+//   - The machines are frozen (onFrame skips Update). GONE is evaluated only
+//     inside Update, so not calling it cancels any pending countdown.
+//   - One camera_down event goes to the hub and history, plus a rate-limited
+//     push.
 //
-//   - FREEZE the bike + person machines (onFrame short-circuits, exactly like
-//     the lightning guard): no Update, no transition, so no BIKE_GONE can fire
-//     from a dead feed. Because bike-GONE is Update-driven (fsm.go checks
-//     t.Sub(absentSince) inside Update, there is no background timer), simply
-//     not calling Update is sufficient to cancel any pending GONE countdown.
-//   - Emit ONE camera_down event to the hub + durable history, and ONE ntfy
-//     push ("Camera feed lost — alerts paused"), on the feed-down bucket's own
-//     rate limit.
+// When frames resume it emits camera_restored (push optional) and resets both
+// machines to StateAbsent so a stale EMA or absence clock cannot fire.
 //
-// On frames resuming:
-//
-//   - Emit camera_restored (event always; push optional, default off).
-//   - Unfreeze and REBASELINE the machines: Machine.Reset() returns each to
-//     StateAbsent with the EMA and absence clock cleared, so the machines seed
-//     fresh from the resuming detections instead of letting a stale EMA / stale
-//     absentSince fire a spurious PRESENT or GONE the instant the feed is back.
-//
-// Concurrency: enter/restore run on the single SSE-ingest goroutine (frame
-// arrival, connection-drop) and on the monitor-ticker goroutine (timeout). mu
-// serialises the two. frozen is an atomic.Bool so onFrame — hot path on the
-// SSE goroutine — reads it lock-free, mirroring the lightning freeze gate.
+// Concurrency: enter/restore run on the ingest goroutine and the monitor
+// ticker, serialized by mu. frozen is an atomic.Bool read lock-free by onFrame.
 package main
 
 import (
@@ -68,16 +50,18 @@ const (
 	// phone; one push when it first goes down is the signal.
 	cameraDownRateLimit = 10 * time.Minute
 
-	// feedStreamCameraID / feedStreamZoneID identify the camera-health stream on
-	// the hub + history feeds. It is a distinct stream from the bike/person
-	// object streams so the dashboard can render feed-health on its own lane.
-	feedStreamCameraID = "driveway"
-	feedStreamZoneID   = "camera-feed"
+	// healthCameraID names the camera on the camera-health streams (feed loss
+	// and scene alignment). It matches the stream name in detector/streams.json.
+	healthCameraID = "camera1"
+
+	// feedStreamZoneID keeps feed-health events on their own dashboard lane,
+	// separate from the bike/person object streams.
+	feedStreamZoneID = "camera-feed"
 )
 
 // feedStreamID is the identity stamped on camera_down / camera_restored events.
 // Distinct ObjectClass ("camera") keeps it off the object streams' filters.
-var feedStreamID = dwellfsm.StreamID{CameraID: feedStreamCameraID, ZoneID: feedStreamZoneID, ObjectClass: "camera"}
+var feedStreamID = dwellfsm.StreamID{CameraID: healthCameraID, ZoneID: feedStreamZoneID, ObjectClass: "camera"}
 
 const (
 	feedAlertKey      = "alert"
@@ -110,13 +94,10 @@ func newFeedNtfyEmitter(cfg config) feedNtfyEmitter {
 	}
 }
 
-// feedWatcher tracks SSE frame flow and freezes the dwell machines when the
-// feed goes dark. It is the notifier-side camera-health gate.
-//
-// The zero value is not usable; construct with newFeedWatcher. onFrameArrival,
-// onConnected, and connectionDropped are called from the SSE-ingest goroutine;
-// run's ticker calls checkTimeout from its own goroutine. mu serialises the
-// enter/restore transitions; frozen is read lock-free by onFrame.
+// feedWatcher freezes the dwell machines when frames stop arriving. Construct
+// with newFeedWatcher. onFrameArrival, onConnected and connectionDropped run
+// on the ingest goroutine; checkTimeout runs on the monitor goroutine. mu
+// serializes enter/restore; onFrame reads frozen lock-free.
 type feedWatcher struct {
 	log     *slog.Logger
 	bikeM   *dwellfsm.Machine
@@ -138,13 +119,11 @@ type feedWatcher struct {
 	// FEED_RESTORE_PUSH=1.
 	restorePush           bool
 	checkpointInvalidator func(string)
-	// spatialReset cancels notifier-owned alert/timing state that cannot be
-	// trusted across an unobserved interval. It deliberately does not touch the
-	// dwellfsm Machines: those remain on the spatial pipeline's owner path and
-	// are rebaselined by restoreLocked before the first recovered frame.
-	//
-	// The callback runs once per down transition, under mu, after frozen is
-	// raised. It must not call back into feedWatcher.
+	// spatialReset clears notifier-owned alert and timing state that cannot be
+	// trusted across a gap. It never touches the dwellfsm Machines, which
+	// restoreLocked rebaselines on their owner path. Runs once per down
+	// transition, under mu, after frozen is raised; it must not call back into
+	// feedWatcher.
 	spatialReset func()
 
 	// frozen is the lock-free gate onFrame reads to short-circuit machine
@@ -204,25 +183,17 @@ func (w *feedWatcher) isFrozen() bool {
 	return w.frozen.Load()
 }
 
-// onFrameArrival records that a frame just arrived and, if the preceding gap was
-// an outage, rebaselines the machines BEFORE this frame is processed. Called from
-// the SSE-ingest goroutine on every parsed frame.
+// onFrameArrival records a frame and, if the preceding gap was an outage,
+// rebaselines the machines before the frame is processed. Called from the
+// ingest goroutine on every parsed frame.
 //
-// Two outage cases, handled atomically so no false BIKE_GONE can slip through:
+//   - Already down: restore.
+//   - Not down, but the gap since the last frame is >= feedDownAfter (the
+//     monitor tick has not caught it yet): run the full down→restore cycle
+//     here, since the machines still hold a stale absence clock that would
+//     fire a false GONE on this frame.
 //
-//   - Already down (the monitor or a connection-drop declared it): restore.
-//   - Not yet down, but the gap since the last frame is >= feedDownAfter: the
-//     feed was dark for a full window that the 5s monitor tick had not yet caught
-//     (a frame landing between ticks). We MUST NOT just overwrite lastFrame and
-//     proceed — the machines still carry a stale absentSince that would fire a
-//     false GONE on this very frame. So we run the full down→restore cycle here:
-//     the outage is recorded (camera_down, rate-limited push) AND the machines
-//     are rebaselined, exactly as if the monitor had caught it.
-//
-// The gap check reads lastFrame BEFORE it is overwritten. Everything runs under a
-// single mu hold (via the *Locked helpers) so the down/frozen/machine state stays
-// consistent and this frame — processed by onFrame right after — sees fresh
-// machines, never a stale absence clock.
+// lastFrame is read before it is overwritten, all under one mu hold.
 func (w *feedWatcher) onFrameArrival(now time.Time) bool {
 	w.mu.Lock()
 	expiredGap := w.started && !w.down && now.Sub(w.lastFrame) >= w.feedDownAfter
@@ -338,13 +309,10 @@ func (w *feedWatcher) connectionDropped(now time.Time) {
 	w.enterDown(now)
 }
 
-// checkTimeout declares the feed down if no frame has arrived within
-// feedDownAfter. Called from the monitor ticker. The timeout DECISION and the
-// down TRANSITION happen under a single mu hold (enterDownLocked) so a frame
-// arriving between "decide" and "act" cannot leave a stale decision standing —
-// its onFrameArrival either wins the lock first (bumping lastFrame, so the
-// timeout no longer holds) or after (finding down already set, triggering a
-// clean restore). No-op before the first frame (started) and while already down.
+// checkTimeout declares the feed down if no frame arrived within
+// feedDownAfter. The decision and transition share one mu hold, so a racing
+// frame either refreshes lastFrame first or finds down already set and
+// restores. No-op before the first frame and while already down.
 func (w *feedWatcher) checkTimeout(now time.Time) {
 	w.mu.Lock()
 	var (
@@ -361,15 +329,10 @@ func (w *feedWatcher) checkTimeout(now time.Time) {
 	}
 }
 
-// enterDownLocked performs the full FEED_DOWN transition while the caller holds
-// mu: flips down, raises the frozen gate, and computes the rate-limit decision —
-// all atomically, so down and frozen can never disagree and onFrame (which reads
-// frozen lock-free) never slips an Update through mid-transition. Returns the
-// camera_down event, whether the push bucket allows a buzz, and ok=false when
-// already down (idempotent no-op). The caller emits AFTER releasing mu so the
-// blocking ntfy POST never holds the lock; publish ordering vs restore is
-// preserved because both transitions are serialised by mu and emit in the same
-// order they flip state.
+// enterDownLocked performs the FEED_DOWN transition with mu held: it sets
+// down, raises frozen and takes the rate-limit decision together, so onFrame
+// never sees them disagree. It returns the camera_down event, whether to push,
+// and ok=false when already down. The caller emits after releasing mu.
 func (w *feedWatcher) enterDownLocked(now time.Time) (dwellfsm.Event, bool, bool) {
 	if w.down {
 		return dwellfsm.Event{}, false, false
@@ -437,16 +400,9 @@ func (w *feedWatcher) restoreLocked(now time.Time) (dwellfsm.Event, bool) {
 	return ev, true
 }
 
-// emit sends the ntfy push when push is true. The hub + history publish already
-// happened under mu inside the locked transition; only the blocking ntfy POST is
-// deferred to here, off the lock. No-op push otherwise.
-//
-// ntfy push ORDERING across transitions is intentionally best-effort, not
-// guaranteed: sendPush spawns a goroutine, so a camera_restored push could in
-// principle land before its camera_down push. This is benign — restore pushes
-// are OFF by default (restorePush), the camera_down bucket is rate-limited, and
-// the durable/hub record (which IS strictly ordered, published under mu) is the
-// authority the dashboard renders. We do not serialise the phone buzzes.
+// emit sends the ntfy push, off the lock; the hub and history publish already
+// happened under mu. Pushes are sent from goroutines, so their order across
+// transitions is best-effort; the hub/history record is strictly ordered.
 func (w *feedWatcher) emit(ev dwellfsm.Event, push bool) {
 	if push {
 		w.sendPush(ev)

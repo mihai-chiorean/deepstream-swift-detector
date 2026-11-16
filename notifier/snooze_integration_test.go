@@ -54,7 +54,7 @@ func testZones() *atomic.Pointer[loadedZones] {
 // server: it must skip non-data lines and unparseable frames, feed valid frames
 // to the machines, and return a "stream ended" error when the server closes.
 // A non-200 status is a distinct error branch. This exercises the SSE ingest
-// path end-to-end (the largest previously-uncovered block).
+// path end-to-end.
 func TestConsumeSSEOnce_ParsesAndEnds(t *testing.T) {
 	// Bad status branch.
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -293,7 +293,7 @@ func TestAlertEmittersCarryActionHeader(t *testing.T) {
 }
 
 // TestSnoozeArmedAtArmSuppressesAfterAutoRearm is the ordered version of the
-// in-flight-return case codex flagged: a person dwell arms UNDER a snooze, the
+// in-flight-return case: a person dwell arms UNDER a snooze, the
 // bike returns (auto-rearm CLEARS the snooze) before the dwell fires, and the
 // fire must STILL be suppressed (snoozedAtArm), never sending a push for the
 // ride-out's own dwell.

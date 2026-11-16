@@ -30,8 +30,7 @@ public struct ImageQualityFeatures: Sendable, Codable, Equatable {
     public let contrastRatio: Double
     public let gradientRatio: Double
     public let affectedTileFraction: Double
-    /// Whole 320x180 tap occupancy. This is diagnostic; GlobalChangeGuard is
-    /// the only component that gives it behavioral meaning.
+    /// Whole-tap occupancy; diagnostic only here.
     public let foregroundFraction: Double
     /// EWMA foreground occupancy over the exact 4x3 scored tile footprint.
     public let criticalRegionForegroundFraction: Double
@@ -121,8 +120,8 @@ public struct ImageQualitySnapshot: Sendable, Codable, Equatable {
     }
 }
 
-/// Immutable, corpus-produced clean references. The observer deliberately does
-/// not learn or drift these references online; an offline corpus qualification step produces them.
+/// Clean references produced offline. The observer never learns or updates
+/// them at runtime.
 public struct ImageQualityProfileSet: Sendable, Codable, Equatable {
     public static let supportedSchema = "swift-edge-vision.image-quality-profile/v1"
 
@@ -199,9 +198,8 @@ public struct ImageQualityTileReference: Sendable, Codable, Equatable {
     }
 }
 
-/// One-frame, pre-hysteresis result produced by the same feature and seed-rule
-/// path as the live observer. Qualification tooling uses this to separate a
-/// rule miss from expected entry/recovery latency.
+/// One frame scored by the live feature path, before hysteresis, so offline
+/// tooling can tell a rule miss from entry/recovery latency.
 public struct ImageQualitySampleAssessment: Sendable, Codable, Equatable {
     public let level: ImageQualityLevel
     public let reason: ImageQualityReason
@@ -221,8 +219,8 @@ public struct ImageQualitySampleAssessment: Sendable, Codable, Equatable {
     }
 }
 
-/// Sparse image-observability observer. It has no alert/FSM/ZoneSpec authority.
-/// All work is bounded to at most 12 tiles in the motorcycle critical region.
+/// Observe-only image-usability monitor over at most 12 tiles of the
+/// critical region. It does not gate alerts or edit the ZoneSpec.
 public actor ImageQualityMonitor {
     public struct Configuration: Sendable, Equatable {
         public let degradedRatio: Double
@@ -343,9 +341,8 @@ public actor ImageQualityMonitor {
 
     public func snapshot() -> ImageQualitySnapshot { current }
 
-    /// Zone revisions invalidate reference geometry. This never edits the
-    /// ZoneSpec or learns a replacement profile; a corpus-produced exact-hash
-    /// profile must be supplied before decisions resume.
+    /// A new zone revision invalidates the reference geometry; decisions
+    /// resume only once a profile for the exact new hash is supplied.
     public func updateZoneSpec(_ updated: SceneZones, profiles: ImageQualityProfileSet? = nil) {
         zones = updated
         tiles = Self.makeTiles(zones: updated)
@@ -395,9 +392,8 @@ public actor ImageQualityMonitor {
         )
     }
 
-    /// Offline qualification supplies the independently recorded critical
-    /// scalar from its v2 manifest. Live code must use the mask-backed public
-    /// entry point above and cannot fall back to this path.
+    /// Offline entry point taking a recorded critical-region foreground
+    /// fraction. Live code uses the mask-backed overload above.
     @discardableResult
     func evaluateQualified(
         _ frame: SceneLumaFrame,
@@ -486,8 +482,7 @@ public actor ImageQualityMonitor {
         return current
     }
 
-    /// Corpus/scorer helper: produce immutable reference features from one
-    /// explicitly labelled-clean frame. Production never calls this online.
+    /// Offline only: reference features from one frame labelled clean.
     public static func referenceProfile(
         from frame: SceneLumaFrame,
         zones: SceneZones
@@ -514,9 +509,7 @@ public actor ImageQualityMonitor {
         )
     }
 
-    /// Build a robust immutable reference by taking the component-wise median
-    /// of explicitly labelled-clean detector-native frames. The same tile
-    /// extraction above is used for every source frame.
+    /// Offline only: component-wise median over frames labelled clean.
     public static func referenceProfile(
         from frames: [SceneLumaFrame],
         zones: SceneZones
@@ -545,9 +538,8 @@ public actor ImageQualityMonitor {
         )
     }
 
-    /// Score one frame before entry/recovery hysteresis. Returns nil for a
-    /// malformed frame or mismatched profile. Production `evaluate` delegates
-    /// to this exact analysis path after its inhibition gates.
+    /// Nil for a malformed frame or mismatched profile. `evaluate` uses this
+    /// same path after its inhibition gates.
     public static func assess(
         _ frame: SceneLumaFrame,
         zones: SceneZones,
@@ -911,9 +903,8 @@ public actor ImageQualityMonitor {
         let tapHeight = zones.spec.calibration.tapSize[1]
         guard sourceWidth > 0, sourceHeight > 0, tapWidth > 0, tapHeight > 0 else { return [] }
 
-        // Multiply first so identity scaling stays exact (for example,
-        // 110 * 180 / 180 == 110). Dividing first can round just above an
-        // integral endpoint and make ceil() grow the ROI by one pixel.
+        // Multiply before dividing so identity scaling stays exact; otherwise
+        // ceil() can grow the ROI by a pixel.
         let left = max(0, Int(floor(
             (points.map(\.x).min() ?? 0) * Double(tapWidth) / sourceWidth
         )))

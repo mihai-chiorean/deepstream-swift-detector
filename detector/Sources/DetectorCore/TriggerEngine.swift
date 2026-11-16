@@ -1,64 +1,23 @@
 // TriggerEngine.swift
-// Consumes DetectionFrame + MotionEvent streams, emits Trigger events.
+// Correlates motion events with tracked YOLO boxes and emits Trigger events.
 //
-// EXPERIMENTAL, not used for alerting. Alerts come from the downstream
-// presence state machines that consume the detections stream. The engine is
-// kept because it consumes the motion stream that drives GlobalChangeGuard
-// and writes the trigger audit log.
+// Experimental: alerts come from the downstream presence state machines, not
+// from here. The engine stays because it consumes the motion stream that
+// drives GlobalChangeGuard and writes the trigger audit log.
 //
-// Correlation model (Epic 3.1):
-//   For each MotionEvent, look back at the YOLO box ring for the past ±1 s.
-//   A YOLO box (class person or vehicle) is "correlated" when:
-//     (a) IoU(blob, box) ≥ Constants.minTriggerIoU, OR
-//         centroid distance ≤ max(blob_diag, box_diag)
-//     AND
-//     (b) |motion_event.t − box_timestampNs / 1e9| ≤ maxTemporalSlackMs / 1000
+// A motion event yields:
+//   - .correlated(class:) for each class whose box overlaps the blob
+//     (IoU >= minTriggerIoU, or centroids within the larger diagonal), was
+//     seen within maxTemporalSlackMs, and whose track has persisted for
+//     minTrackFrames frames;
+//   - .unexplainedMotion when the blob area is >= largeBlobAreaPx and no box
+//     correlates.
+// Each kind has its own cooldown (Constants.cooldownNs(for:)). Suppressed
+// triggers are still written to the audit log with gated="debounce".
 //
-// Track persistence filter (Epic 3.2):
-//   A correlated trigger fires only when the track has been seen in ≥ N
-//   consecutive frames.  Track ID 0 (unconfirmed) never satisfies persistence.
-//   Persistence entries expire after Constants.trackExpiryNs.
-//
-// Unexplained-motion fallback (Epic 3.3):
-//   When blob.areaPx ≥ Constants.largeBlobAreaPx AND no YOLO box is correlated
-//   within ±1 s → emit .unexplainedMotion.  Fires alongside .correlated when
-//   both criteria are satisfied.
-//
-// Reconnect contract (Part 2):
-//   clearTrackState() nukes trackPersistence + yoloRing so stale
-//   IDs from a dead pipeline cycle cannot cause false-positive triggers on the
-//   next cycle.  GStreamerFrameReader's reconnect loop calls this between teardown
-//   and pipeline rebuild — see GStreamerFrameReader.swift "Reconnect design".
-//
-// Debounce / cooldown (Epic 9):
-//   fire() maintains a per-kind timestamp of the last fired trigger.  If the
-//   elapsed time since the last fire of the same kind is less than the
-//   configured cooldown, the trigger is suppressed (not yielded, not clipped).
-//   The audit log still receives every suppressed trigger so the full event
-//   history is preserved.  Suppression is scoped to this engine instance, which
-//   corresponds to one stream, so two streams can fire the same kind
-//   simultaneously without interfering.
-//
-//   Cooldown defaults (env-var overrideable, see Constants):
-//     .unexplainedMotion  → 500 ms   (eliminates the trigger storm)
-//     .correlated         → 500 ms
-//     .lostTrack          →   0 ms   (fires once per track; no burst possible)
-//
-// Trigger gating:
-//   Debounce is the only gate that suppresses trigger emission.
-//     Suppresses trigger emission entirely.  gated="debounce" in audit.
-//
-// SHM ring capture:
-//   When SHM_RING_ENABLED=1 and shmCaptureStart / shmCaptureFinalize callbacks
-//   are injected at init time, fire() starts a per-trigger RAM-ring capture
-//   under /dev/sev-shm/. The SHM path uses an adaptive motion-quiet bail
-//   (250 ms poll, 5 s quiet OR 12 s hard cap). After
-//   finalize, the bin path is appended to the audit row as shm_clip_path.
-//
-// Concurrency:
-//   TriggerEngine is an actor.  The two input streams are consumed in
-//   parallel tasks inside `run()`.  All ring-buffer and state mutations happen
-//   on the actor's executor — no additional locks needed.
+// The engine is an actor; run() drains the two input streams in parallel
+// child tasks, so there is no ordering between a frame and a motion event
+// that were produced at the same time.
 
 #if canImport(Glibc)
     import Glibc
@@ -76,8 +35,7 @@ import Logging
 
 // MARK: - Stamped YOLO box
 
-/// A Detection with the wall-clock timestamp (ns since epoch) at which it was
-/// observed.  Stored in the per-track ring buffer.
+/// A Detection with the wall-clock time (ns since epoch) it was ingested.
 private struct StampedDetection: Sendable {
     let detection: Detection
     let timestampNs: UInt64
@@ -93,66 +51,56 @@ public actor TriggerEngine {
     private let motion: AsyncStream<MotionEvent>
     private let auditLog: TriggerAuditLog
 
-    /// Lightning guard — suppresses motion-triggering during global illumination
-    /// changes (IR-cut day/night flips, headlight sweeps).  Shared with the
-    /// DetectionBroadcaster so that the SSE JSON payload carries "global_change":true
-    /// for the same frames the trigger path is suppressing.
-    /// Nil when GLOBAL_CHANGE_ENABLED is not "1" (default on, guard is always
-    /// created by the caller).
+    /// Suppresses motion triggers during whole-frame illumination changes. Shared
+    /// with DetectionBroadcaster so SSE frames carry "global_change" for the same
+    /// episodes.
     private let globalChangeGuard: GlobalChangeGuard?
 
     // MARK: SHM ring callbacks
 
-    /// Called on trigger fire (after debounce) to begin a per-trigger RAM-ring
-    /// capture.  Signature: (triggerUUIDString, prerollCutoffNs) -> Bool.
-    /// Nil when SHM_RING_ENABLED is not set.
+    /// (triggerUUID, prerollCutoffNs) -> started. Nil unless SHM_RING_ENABLED.
     private let shmCaptureStart: (@Sendable (String, UInt64) -> Bool)?
 
-    /// Called after the motion-quiet bail to finalize the per-trigger file.
-    /// Signature: () -> String?  (returns the absolute file path or nil on error).
-    /// Nil when SHM_RING_ENABLED is not set.
+    /// Finalizes the capture; returns the file path, or nil on error.
     private let shmCaptureFinalize: (@Sendable () -> String?)?
 
-    /// Long-lived trigger stream.  Mirrors DetectionBroadcaster's AsyncStream pattern.
     public let triggers: AsyncStream<Trigger>
     private let triggerContinuation: AsyncStream<Trigger>.Continuation
 
     // MARK: Ring buffers
 
-    /// Recent motion events (last Constants.motionRingWindowNs).
     private var motionRing: [MotionEvent] = []
 
-    /// Per-track YOLO box history (last Constants.yoloRingWindowNs).
     private var yoloRing: [Int: [StampedDetection]] = [:]
 
-    /// Track persistence state.  Key = trackId (tracker IDs start at 0;
-    /// detections without an assigned ID carry trackId == nil and never enter).
+    /// Keyed by tracker ID. Untracked detections (trackId == nil) never enter.
     private var trackPersistence: [Int: TrackPersistence] = [:]
 
-    // MARK: Debounce state (Epic 9)
+    // MARK: Debounce state
 
-    /// Records the wall-clock timestamp (ns) of the most recent trigger that
-    /// was allowed through for each TriggerKind.  Suppression check in fire()
-    /// compares `currentTimeNs() - lastFiredNs[kind]` against the cooldown.
-    ///
-    /// Keyed by TriggerKind (Hashable).  Missing key = never fired = allow.
+    /// Wall-clock time (ns) of the last emitted trigger per kind.
     private var lastFiredNs: [TriggerKind: UInt64] = [:]
 
-    /// Optional v2 scene-zone lookup. When present, fire() enriches
-    /// every audit-log row with a `zones` field listing the zones the trigger's
-    /// detections' footpoints fell into. Nil means SCENE_ZONES_PATH /
-    /// SCENE_ZONES_JSON is unset; the audit log omits the field entirely.
+    /// Zones for the audit log's `zones` field; the field is omitted when both
+    /// are nil. The store, when present, wins and supports hot reload.
     private let sceneZones: SceneZones?
-    /// When present, this is the authoritative hot-reloadable snapshot. The
-    /// immutable `sceneZones` argument remains for focused tests and callers
-    /// that do not need runtime reload.
     private let sceneZonesStore: SceneZonesStore?
-    /// Current registration snapshot from the detector-owned checker. Audit
-    /// membership uses its accepted small translation to map observed
-    /// footpoints back into the authored ZoneSpec coordinate system.
+    /// Registration result used to map observed footpoints back into the
+    /// authored zone coordinates.
     private let sceneValiditySnapshot: (@Sendable () async -> SceneValiditySnapshot?)?
 
     private let logger: Logger
+
+    /// Detection frames ingested so far. Tests use it to order the two inputs,
+    /// which run() otherwise consumes concurrently.
+    internal private(set) var ingestedFrameCount = 0
+
+    /// Wall clock (ns) for ingestion and debounce. Tests replace it.
+    private var now: @Sendable () -> UInt64 = currentTimeNs
+
+    internal func setClock(_ clock: @escaping @Sendable () -> UInt64) {
+        now = clock
+    }
 
     // MARK: Init
 
@@ -186,8 +134,8 @@ public actor TriggerEngine {
 
     // MARK: - Run
 
-    /// Consume both input streams in parallel.  Returns when either stream
-    /// finishes (i.e. on pipeline shutdown).
+    /// Consumes both input streams in parallel. Returns when both have finished,
+    /// then finishes `triggers`.
     public func run() async {
         await withTaskGroup(of: Void.self) { group in
             group.addTask { [detections] in
@@ -197,7 +145,7 @@ public actor TriggerEngine {
             }
             group.addTask { [motion] in
                 for await event in motion {
-                    await self.ingestMotionEvent(event)  // always async (may await globalChangeGuard)
+                    await self.ingestMotionEvent(event)
                 }
             }
             await group.waitForAll()
@@ -206,20 +154,12 @@ public actor TriggerEngine {
         logger.info("TriggerEngine: both input streams finished")
     }
 
-    // MARK: - Reconnect support (Part 2)
+    // MARK: - Reconnect support
 
-    /// Nuke all per-track state accumulated from the previous pipeline cycle.
-    ///
-    /// Must be called between pipeline teardown and pipeline rebuild so that
-    /// track IDs assigned by the previous nvtracker instance (which restart from
-    /// low values after reconnect) do not match the persistence counts of
-    /// different objects from the prior cycle — avoiding false-positive triggers.
-    ///
-    /// Also clears yoloRing because stale detections from the dead cycle would
-    /// skew temporal correlation for events arriving on the new cycle.
-    ///
-    /// Debounce state is intentionally retained across reconnects so that a
-    /// burst that straddles a reconnect does not bypass the cooldown window.
+    /// Drops per-track state from the previous pipeline cycle. Call between
+    /// teardown and rebuild: a new nvtracker reuses low track IDs, which must
+    /// not inherit another object's persistence count. Debounce state is kept so
+    /// a burst that straddles a reconnect still respects the cooldown.
     public func clearTrackState() {
         let cleared = trackPersistence.count
         trackPersistence.removeAll(keepingCapacity: true)
@@ -232,7 +172,8 @@ public actor TriggerEngine {
     // MARK: - Detection frame ingestion
 
     private func ingestDetectionFrame(_ frame: DetectionFrame) {
-        let nowNs = currentTimeNs()
+        defer { ingestedFrameCount += 1 }
+        let nowNs = now()
         expireTrackPersistence(nowNs: nowNs)
         evictYoloRing(nowNs: nowNs)
 
@@ -243,7 +184,6 @@ public actor TriggerEngine {
             let stamped = StampedDetection(detection: det, timestampNs: nowNs)
             yoloRing[trackId, default: []].append(stamped)
 
-            // Update track persistence.
             if var p = trackPersistence[trackId] {
                 p.consecutiveFrames += 1
                 p.lastSeenNs = nowNs
@@ -261,23 +201,20 @@ public actor TriggerEngine {
     // MARK: - Motion event ingestion
 
     private func ingestMotionEvent(_ event: MotionEvent) async {
-        // Lightning guard: evaluate the global-change signal FIRST.
-        // If fg/total > threshold (or we are within the hold period after a spike),
-        // skip the motion-trigger path entirely.  The guard itself is responsible
-        // for logging one line per episode start/end.
+        // During a global illumination change the event is dropped before it
+        // enters the motion ring.
         if let guard_ = globalChangeGuard {
             let suppress = await guard_.evaluate(event)
             if suppress { return }
         }
 
-        let nowNs = currentTimeNs()
+        let nowNs = now()
         evictMotionRing(nowNs: nowNs)
         motionRing.append(event)
 
-        // Collect correlated YOLO boxes.
         let correlated = correlatedDetections(for: event, nowNs: nowNs)
 
-        // Emit .correlated triggers (one per unique track that passes persistence).
+        // At most one .correlated trigger per class per motion event.
         var emittedClasses = Set<String>()
         for det in correlated {
             guard let trackId = det.trackId else { continue }
@@ -299,7 +236,6 @@ public actor TriggerEngine {
             await fire(trigger)
         }
 
-        // Emit .unexplainedMotion when blob is large and no YOLO correlate exists.
         if event.areaPx >= Constants.largeBlobAreaPx && correlated.isEmpty {
             let trigger = makeTrigger(
                 kind: .unexplainedMotion,
@@ -314,8 +250,6 @@ public actor TriggerEngine {
 
     // MARK: - Correlation
 
-    /// Returns all YOLO detections in the ring that are spatially + temporally
-    /// correlated with the given motion event.
     private func correlatedDetections(
         for event: MotionEvent,
         nowNs: UInt64
@@ -325,12 +259,10 @@ public actor TriggerEngine {
 
         for (_, ring) in yoloRing {
             for stamped in ring {
-                // Temporal gate.
                 let det = stamped.detection
                 let diff = absDiff(stamped.timestampNs, motionEventNs(event))
                 guard diff <= slackNs else { continue }
 
-                // Spatial gate: IoU threshold OR centroid proximity.
                 if spatiallyCorrelated(blob: event.blobBbox, box: det) {
                     result.append(det)
                 }
@@ -339,11 +271,7 @@ public actor TriggerEngine {
         return result
     }
 
-    /// Returns true when blob and box satisfy the spatial correlation criteria.
-    ///
-    /// Criteria (OR):
-    ///   IoU(blob, box) ≥ Constants.minTriggerIoU
-    ///   centroid distance ≤ max(blob_diag, box_diag)
+    /// IoU >= minTriggerIoU, or centroid distance <= the larger diagonal.
     private func spatiallyCorrelated(
         blob: MotionEvent.BlobBbox,
         box det: Detection
@@ -354,7 +282,6 @@ public actor TriggerEngine {
         )
         if iou >= Constants.minTriggerIoU { return true }
 
-        // Centroid proximity fallback.
         let blobCx = blob.x + blob.w / 2
         let blobCy = blob.y + blob.h / 2
         let boxCx = det.x + det.width / 2
@@ -415,12 +342,9 @@ public actor TriggerEngine {
         }
     }
 
-    // MARK: - Motion ring query (used by optional SHM capture)
+    // MARK: - Motion ring query (SHM capture)
 
-    /// Returns the timestamp (ns) of the most-recent motion event in the ring
-    /// that arrived after `afterNs`, or nil if no such event exists.
-    ///
-    /// Actor-isolated: safe to call from within the fire() SHM task via `await`.
+    /// Latest motion-event time (ns) after `afterNs`, or nil.
     func lastMotionEventNs(after afterNs: UInt64) -> UInt64? {
         motionRing
             .map { motionEventNs($0) }
@@ -438,12 +362,9 @@ public actor TriggerEngine {
         nowNs: UInt64
     ) -> Trigger {
         let id = UUID()
-        // Snapshot person/vehicle detections from the yoloRing window (~±1s).
-        // Fast-moving subjects (bikes, runners) crossing the frame in <500ms
-        // may not be present at the exact trigger ms even though YOLO saw them
-        // earlier or later. Including them here lets the post-hoc filter in
-        // vlm-verifier verify against the clip window, not a single
-        // frame. De-dup by trackId to avoid emitting the same track many times.
+        // Every person/vehicle track in the ring window, one entry per track: a
+        // fast subject may be absent from the exact trigger frame but present
+        // elsewhere in the clip.
         var seenTrackIds = Set<Int>()
         var recent: [Detection] = []
         for (_, ring) in yoloRing {
@@ -469,27 +390,16 @@ public actor TriggerEngine {
         )
     }
 
-    /// Emit a trigger, applying per-kind debounce.
-    ///
-    /// Gate 1 (debounce) suppresses trigger emission entirely — the trigger is
-    /// audited with gated="debounce" and not yielded to the stream.
-    ///
-    /// SHM ring path:
-    ///   When shmCaptureStart/shmCaptureFinalize are injected and SHM_RING_ENABLED
-    ///   is set, the SHM capture path uses a motion-quiet adaptive window and
-    ///   flushes immediately on finalize.
-    ///   SHM capture fires on every debounce-passing trigger.
-    ///
+    /// Applies the per-kind cooldown, then yields the trigger. With SHM capture
+    /// configured, every emitted trigger starts a capture that ends after
+    /// clipMotionQuietNs without motion or at clipMaxDurationNs; the audit row
+    /// is appended once the capture finishes.
     private func fire(_ trigger: Trigger) async {
         let nowNs = trigger.timestampNs
         let cooldown = Constants.cooldownNs(for: trigger.kind)
 
-        // ── v2 v0: zone enrichment for the audit log ───────
-        //
-        // Computed once per fire() so both the debounce-gated and the
-        // post-async append paths emit the same zones for a given trigger.
-        // Nil sceneZones -> nil extras -> "zones" field is absent in the
-        // emitted JSON. Non-nil sceneZones with no box matches -> "zones":[].
+        // Computed once so the suppressed and emitted audit rows agree. No zones
+        // configured -> field absent; configured but no match -> "zones":[].
         let zonesSnapshot = sceneZonesStore?.snapshot() ?? sceneZones
         let validitySnapshot: SceneValiditySnapshot?
         if let sceneValiditySnapshot {
@@ -505,7 +415,6 @@ public actor TriggerEngine {
             ))
         }
 
-        // ── Gate 1: per-kind debounce — suppresses trigger emission entirely ──
         if cooldown > 0, let lastNs = lastFiredNs[trigger.kind] {
             let elapsed = nowNs >= lastNs ? nowNs - lastNs : 0
             if elapsed < cooldown {
@@ -520,12 +429,7 @@ public actor TriggerEngine {
             }
         }
 
-        // ── Trigger fires: yield to stream, record debounce anchor ───────────
-        //
-        // All triggers that pass debounce are emitted unconditionally. The audit
-        // append is deferred until the optional SHM capture finishes. We still
-        // update the debounce anchor immediately here so
-        // the engine doesn't emit a second trigger during the async window.
+        // Anchor the cooldown now, not after the capture task below finishes.
         lastFiredNs[trigger.kind] = nowNs
         triggerContinuation.yield(trigger)
         logger.info("Trigger fired", metadata: [
@@ -533,27 +437,16 @@ public actor TriggerEngine {
             "kind": "\(trigger.kind)",
         ])
 
-        // ── SHM ring capture ─────────────────────────────
-        //
-        // Start a SHM capture for every debounce-passing trigger. The SHM
-        // verifier (task 2.2) will make its own sampling decision from the bin.
-        //
-        // Preroll cutoff: trigger.timestampNs - clipPrerollNs.
         let shmStartCallback = shmCaptureStart
         let shmFinalizeCallback = shmCaptureFinalize
         let shmEnabled = Constants.shmRingEnabled
 
-        // ── Async task: optional SHM capture + audit append ─────────────────
-        //
-        // The task captures copies of all closure/value references it needs;
-        // actor-isolated state is accessed via `await self.*`.
         let triggerNs = trigger.timestampNs
         let triggerID = trigger.id
         let triggerForAudit = trigger
         let extrasCopy = extras
 
         Task {
-            // ── SHM capture path ─────────────────────────────────────────────
             var shmClipPath: String? = nil
 
             if shmEnabled, let startFn = shmStartCallback, let finalizeFn = shmFinalizeCallback {
@@ -564,8 +457,7 @@ public actor TriggerEngine {
                 let started = startFn(uuidStr, prerollStart)
 
                 if started {
-                    // Adaptive motion-quiet wait (250 ms poll, quiet window or
-                    // 12 s hard cap).
+                    // Poll every 250 ms until motion is quiet or the hard cap.
                     let hardCapNs = triggerNs + Constants.clipMaxDurationNs
                     var lastMotionNs: UInt64 = triggerNs
                     while true {
@@ -575,10 +467,10 @@ public actor TriggerEngine {
                         let wallNs = currentTimeNs()
                         let quietElapsed = wallNs >= lastMotionNs ? wallNs - lastMotionNs : 0
                         if quietElapsed >= Constants.clipMotionQuietNs {
-                            break  // Motion settled for the configured quiet window
+                            break
                         }
                         if wallNs >= hardCapNs {
-                            break  // Hard cap reached
+                            break
                         }
                     }
                     shmClipPath = finalizeFn()
@@ -595,7 +487,6 @@ public actor TriggerEngine {
                 }
             }
 
-            // ── Audit log (now that we have shmClipPath) ─────────────────────
             await auditLog.append(triggerForAudit, shmClipPath: shmClipPath, extras: extrasCopy)
 
         }
@@ -633,7 +524,7 @@ public actor TriggerEngine {
             }
             seen.formUnion(zones.zoneMembership(forFootpoint: reference))
         }
-        // Stable order: enum case order. Tests + monitor.html expect deterministic.
+        // Enum case order, so output is deterministic.
         return Zone.allCases.compactMap { seen.contains($0) ? $0.rawValue : nil }
     }
 
@@ -646,15 +537,8 @@ public actor TriggerEngine {
         a >= b ? a - b : b - a
     }
 
-    /// Class IDs for the 11-class label set in labels.txt:
-    /// 0=covered_motorcycle, 1=uncovered_motorcycle, 2=garbage_bin, 3=person, 4=bicycle,
-    /// 5=car, 6=fire_hydrant, 7=truck, 8=bus, 9=dog, 10=cat.
-    /// Classes 2/6/9/10 are untrained-empty placeholders; weights are COCO-inherited zeros.
-    ///
-    /// Trigger set: both motorcycle variants + person + vehicles.
-    /// fire_hydrant, garbage_bin, and animals are not approach-triggers.
-    /// Old 10-class set was {0=motorcycle, 2=person, 3=bicycle, 4=car, 6=truck, 7=bus};
-    /// new 11-class equivalent: {0=covered_moto, 1=uncovered_moto, 3=person, 4=bicycle, 5=car, 7=truck, 8=bus}.
+    /// Class IDs follow labels.txt. Motorcycles, person, bicycle and vehicles
+    /// can trigger; the remaining classes cannot.
     private func isPersonOrVehicle(classId: Int) -> Bool {
         switch classId {
         case 0, 1, 3, 4, 5, 7, 8: return true
@@ -680,7 +564,7 @@ public actor TriggerEngine {
     }
 }
 
-// MARK: - Wall-clock helper (nonisolated, safe to call from actor context)
+// MARK: - Wall clock
 
 private func currentTimeNs() -> UInt64 {
     var ts = timespec()

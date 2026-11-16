@@ -71,15 +71,12 @@ int sev_nvds_flatten(GstBuffer *buf, SEVDetection *out, int maxOut) {
 }
 ```
 
-**Why it is written this way.** Swift's C importer handles flat structs of
-scalars well. It handles GLib lists, unions and DeepStream's macros less well.
-Keeping the walk in C means Swift sees a `SEVDetection` with `Float` and
-`UInt64` fields, and nothing else. The function never maps the buffer, so no
-pixels are touched. An earlier version did map decoded frames from Swift, and
-it leaked NVMM surfaces until the process ran out of memory. The
-`_Static_assert`s exist because the layout is the contract: if someone adds a
-field in the wrong place, the build fails instead of producing shifted
-bounding boxes.
+Swift's C importer handles flat structs of scalars well, and GLib lists,
+unions and DeepStream's macros less well. Keeping the walk in C means Swift
+sees a `SEVDetection` with `Float` and `UInt64` fields and nothing else. The
+function never maps the buffer, so no pixels are touched. The layout is the
+contract, so the `_Static_assert`s turn a misplaced field into a build failure
+rather than shifted bounding boxes.
 
 ## 2. C calls Swift through `@_cdecl`
 
@@ -129,8 +126,7 @@ func sevSceneLumaEntry(
 let owned = Array(UnsafeBufferPointer(start: luma, count: count))
 ```
 
-**Why it is written this way.** `userData` is a `MotionStream` that the
-pipeline actor passed to C with `Unmanaged.passRetained`. The callback uses
+`userData` is a `MotionStream` that the pipeline actor passed to C with `Unmanaged.passRetained`. The callback uses
 `takeUnretainedValue()` because the retain belongs to the pipeline's lifetime,
 not to the call. The `luma` pointer is valid only while C holds the buffer
 mapped, so the first thing Swift does is copy 57,600 bytes into an owned
@@ -138,9 +134,7 @@ mapped, so the first thing Swift does is copy 57,600 bytes into an owned
 `GST_STATE_NULL`, which drains the streaming thread, *before* it releases the
 retained object, so the callback can never see a freed `MotionStream`. Structs
 cross by `const` pointer rather than by value, which keeps the calling
-convention unambiguous as fields are added. The Swift 6.4 move replaces
-`@_cdecl` with the official `@c` attribute (SE-0495) without changing these
-symbol names.
+convention unambiguous as fields are added.
 
 ## 3. From a pad probe to an `AsyncStream`
 
@@ -180,16 +174,15 @@ let id = sev_install_detection_probe(
 )
 ```
 
-**Why it is written this way.** The streaming thread must never wait on Swift
-concurrency, so the only thing it does is `yield`. `.bufferingNewest(4)` is a
+The streaming thread must never wait on Swift concurrency, so the only thing
+it does is `yield`. `.bufferingNewest(4)` is a
 choice about what to lose: if the consumer falls behind, it skips stale frames,
 and GStreamer is never backpressured by Swift. The streams outlive pipeline
 rebuilds. A reconnect swaps the GStreamer graph underneath, while the
 `for await frame in detectionStream` loop in `Detector.swift` keeps running.
-`@unchecked Sendable` is the honest annotation here. The class is shared with
-a C thread the compiler cannot see, and its mutable state is limited to a
-`Sendable` continuation, a `Mutex`, and a watchdog whose own state is
-`Mutex`-protected.
+The class is `@unchecked Sendable` because it is shared with a C thread the
+compiler cannot see. Its state is a `Sendable` continuation, a `Mutex`, and a
+watchdog whose own state is `Mutex`-protected.
 
 ## 4. Scene validity: NCC, a parabolic refine, and a similarity fit
 
@@ -231,18 +224,16 @@ private static func fitRobustSimilarity(
 }
 ```
 
-**Why it is written this way.** Each landmark pair proposes a translation,
+Each landmark pair proposes a translation,
 rotation and scale. The hypothesis with the most inliers wins, and
 `trimmedRobustSimilarity` drops the worst residual until the rest fit within
-the limit. With a handful of landmarks this is exhaustive rather than random,
-so "RANSAC-style" is the accurate description. `fitSimilarity` is the
+the limit. With a handful of landmarks the search is exhaustive rather than random. `fitSimilarity` is the
 closed-form least-squares fit. It treats points as complex numbers, so
 rotation and scale fall out of `atan2` and `hypot`. Fitting one coherent
 transform, not per-landmark offsets, keeps a single false match on repeated
 texture from passing as a camera move.
 
-The decision step is careful about what counts as evidence. Too few confident
-matches is deliberately *not* evidence of displacement:
+Too few confident matches is not treated as evidence of displacement:
 
 ```swift
 guard confident.count >= c.minConfidentLandmarks else {
@@ -254,8 +245,9 @@ guard confident.count >= c.minConfidentLandmarks else {
 }
 ```
 
-The thresholds come from the zone spec. In production they are as follows,
-measured in 1080p source pixels:
+The thresholds come from the zone spec. In
+[`scene-zones/example.json`](../detector/scene-zones/example.json) they are, in
+1080p source pixels:
 
 - **Valid.** Under 7 px of shift, 0.35° of rotation and 0.5% of scale. The
   checker maps detections back into reference coordinates itself and reports
@@ -264,11 +256,10 @@ measured in 1080p source pixels:
   for 3 samples.
 - **Invalid.** Anything larger, immediately.
 
-Inputs are tiny, about a million multiply-adds every five minutes. The
-checker is a pure-Swift actor with value-type inputs and snapshots, and has no
-GStreamer dependency, so its Swift Testing suite runs in milliseconds. (The
-suite is run inside the DeepStream build image, because `swift test` builds
-the whole package, C shim included.)
+Registration runs every five minutes on a 320×180 luma sample. The checker is
+a pure-Swift actor with value-type inputs and snapshots and no GStreamer
+dependency. (Its tests still run inside the DeepStream build image, because
+`swift test` builds the whole package, C shim included.)
 
 ## 5. Actor and `Sendable` boundaries
 
@@ -316,17 +307,17 @@ let sceneValidityTask = Task {
 }
 ```
 
-**Why it is written this way.** Every Swift target compiles in Swift 6
-language mode, so the compiler checks these boundaries. The escape hatches
-are few and each is commented. The two stream bridges are `@unchecked
-Sendable` because a C thread holds them. A few other reference types also carry
-`@unchecked Sendable`, for two different reasons. `FrameLoopWatchdog` guards
-its own state with a lock because it is called from both sides.
-`ReconnectDebounce` has no lock: each reader actor owns exactly one instance
-and only touches it from that actor's executor, so actor confinement, not
-the compiler, is what keeps it race-free. One diagnostic log counter is `nonisolated(unsafe)`, because a lost
-increment only costs a log line. Raw
-pointers never leave the pipeline actor. Snapshots such as
+Every Swift target compiles in Swift 6 language mode, so the compiler checks
+these boundaries except where it is told not to. The two stream bridges are
+`@unchecked Sendable` because a C thread holds them. `FrameLoopWatchdog` is
+too, and guards its state with a `Mutex` because it is called from both sides.
+Two exceptions are not compiler-checked and not lock-protected:
+`ReconnectDebounce` is `@unchecked Sendable` although its async methods are
+nonisolated, so it is race-free only while its one owning reader awaits each
+call before the next; and a log-throttling counter in
+`GStreamerFrameReader.swift` is `nonisolated(unsafe)` and is incremented from
+the streaming thread without synchronization. Raw pointers never leave the
+pipeline actor. Snapshots such as
 `SceneValiditySnapshot` are `Sendable` and `Codable`, so the same value feeds
 the SSE payload, the MQTT retained state topic and the logs.
 
@@ -350,10 +341,11 @@ return try DeepStreamInferenceChainDescription.build(
   ...
 )
 
-// CGStreamer's motion branch calls these Swift entry points, which the
-// Detector target defines. The replay pipeline never builds the motion
-// branch... with --static-swift-stdlib it keeps that code and the link
-// fails without definitions. Trap if one is ever reached.
+// CGStreamer's motion branch (sev_motion_diff.c) calls these Swift entry
+// points, which the Detector target defines. The replay pipeline never builds
+// the motion branch, so they are unreachable here. ...
+// --static-swift-stdlib (the JetPack 7.2.1 image) it keeps that code and the
+// link fails without definitions. Trap if one is ever reached: ...
 @_cdecl("sev_motion_appsink_entry")
 func detectorReplayUnreachableMotionEvent(
   event: UnsafePointer<SEVMotionEvent>?,
@@ -363,14 +355,13 @@ func detectorReplayUnreachableMotionEvent(
 }
 ```
 
-**Why it is written this way.** `DeepStreamInferenceChainDescription` is the
+`DeepStreamInferenceChainDescription` is the
 single declaration of the `nvstreammux → nvinfer → nvtracker` branch.
 Production builds it with `sourcePrefix: "t."` and `liveSource: true`. Replay
 builds it from `filesrc` with `liveSource: false`. Replay results therefore
 describe the production chain rather than a lookalike. Replay refuses to
 overwrite output, requires an independently established frame count, and
 records the SHA-256 of the binary and config files in the trace header. The
-`fatalError` stubs came from the move to `--static-swift-stdlib`. With a
-dynamic stdlib the linker had discarded the unused motion code. With a static
-one it kept that code, and the link needed definitions. A loud trap is better
-than a silent no-op if replay ever grows a motion branch.
+`fatalError` stubs exist because with `--static-swift-stdlib` the linker keeps
+the unused motion code, which then needs definitions; a trap makes any call
+to them visible.

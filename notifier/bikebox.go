@@ -1,32 +1,27 @@
-// bikebox.go — per-event motorcycle boxes for the description sidecar's crop.
+// bikebox.go — per-event motorcycle boxes for the description crop.
 //
-// The description worker used to crop from a static zone polygon, which goes
-// stale when the camera moves. The notifier already sees every detector frame,
-// so it keeps a short, bounded history of the motorcycle box that is in the
-// bike zone and stamps the union over each alert's clip window onto the event:
+// The notifier keeps a short history of the motorcycle box inside the bike
+// zone and stamps the union over each alert's clip window onto the event, so
+// the crop follows the bike rather than a static polygon:
 //
 //	clip.bike_box = {"schema":"swift-edge-vision.bike-box-union/v1",
 //	                 "box":[x1,y1,x2,y2], "frames":N, "first":..., "last":...,
 //	                 "frame":[1920,1080], "zone":[x1,y1,x2,y2]}
 //
-// box is in RAW camera pixels (the detector's own frame, before scene
-// registration), because the worker crops the recorded video. zone is the
-// axis-aligned bound of the bike zone polygon in ZoneSpec reference pixels; the
-// worker only uses it as a coarse containment check. The stamp is best effort
-// and omitted when no qualifying box was seen in the window, in which case the
-// worker logs a reason and falls back.
+// box is in raw camera pixels (before scene registration) because the worker
+// crops the recorded video. zone is the bike zone's bounds in ZoneSpec
+// reference pixels, used only as a coarse containment check. The stamp is
+// omitted when no qualifying box was seen.
 //
-// It also stamps clip.crop_zone, the crop region the optional describe request
-// is made on: the axis-aligned bound of
-// motorcycle_zone united with motorcycle_buffer_zone, in ZoneSpec reference
-// pixels. Spatial alerts only fire while the scene is registered with a small
-// translation, so reference pixels are raw pixels to within that translation.
+// clip.crop_zone is the bounds of motorcycle_zone ∪ motorcycle_buffer_zone in
+// reference pixels. Spatial alerts fire only under a valid registration, so
+// reference pixels match raw pixels to within that translation.
 //
 //	clip.crop_zone = {"schema":"swift-edge-vision.crop-zone/v1",
 //	                  "box":[x1,y1,x2,y2], "frame":[1920,1080]}
 //
-// Storage is hard-bounded: one union box per whole second, at most
-// bikeBoxMaxBuckets seconds. Nothing here is persisted in checkpoints.
+// Storage is bounded: one union box per second, at most bikeBoxMaxBuckets
+// seconds. Nothing here is checkpointed.
 package main
 
 import (

@@ -1,23 +1,17 @@
-// history.go — durable dwell-event history: JSONL persistence + a REST endpoint.
+// history.go — durable event history: JSONL store and the history endpoint.
 //
-// The live SSE feed (GET /api/events/stream, served by the vendored eventfeed
-// package) is ephemeral: a dashboard that connects sees only events emitted
-// while it is connected. This file adds durability so the dashboard's History
-// tab has something to show after a reconnect or a notifier restart.
+// The live feed (GET /api/events/stream) only shows events emitted while a
+// client is connected. This store keeps them across reconnects and restarts.
 //
-//   - eventStore appends every emitted dwellfsm event — the SAME JSON shape the
-//     SSE hub broadcasts (protocol.EventJSON) — to a JSONL file on the
-//     persistent /data volume, one event per line.
-//   - historySink is the dwellfsm.MachineSink that tees events into the store; it
-//     is composed alongside the ntfy + hub sinks in buildMachines.
-//   - GET /api/events/history?since=<RFC3339>&limit=<n> reads the JSONL tail,
-//     filters by time, and returns a newest-first JSON array.
-//   - On startup the store rotates the file: events older than historyMaxAge or
-//     beyond historyMaxEvents (newest-kept) are dropped.
+//   - eventStore appends each event, in the hub's protocol.EventJSON shape, to
+//     a JSONL file, one event per line.
+//   - historySink is the dwellfsm.MachineSink that tees events into the store.
+//   - GET /api/events/history?since=<RFC3339>&limit=<n> returns matching
+//     events newest-first.
+//   - On startup the file is rotated to historyMaxAge / historyMaxEvents.
 //
-// The store writes on a dedicated goroutine fed by a bounded channel, so the
-// per-event Append call never blocks the single-goroutine SSE→dwellfsm loop
-// (drop-newest on a full buffer, mirroring the hub's own backpressure policy).
+// Writes happen on a dedicated goroutine behind a bounded channel, so Append
+// never blocks ingest; a full buffer drops the newest record.
 package main
 
 import (
@@ -155,13 +149,10 @@ func (s *eventStore) Append(e dwellfsm.Event) {
 	_ = s.appendJSON(protocol.ToEventJSON(e))
 }
 
-// appendJSON queues an already-wire-shaped record for persistence, sharing the
-// same bounded channel + drop-newest backpressure as Append. Used by the
-// description-amendment path, which builds a protocol.EventJSON directly (it
-// inherits the original record's stream/kind without reconstructing dwellfsm's
-// StreamID struct). It reports whether the record was admitted so retrying
-// callers never receive a false success after a drop. Non-blocking; safe for
-// concurrent callers.
+// appendJSON queues an already-wire-shaped record (used by the description
+// path), with the same bounded channel and drop-newest policy as Append. It
+// reports whether the record was admitted. Non-blocking; safe for concurrent
+// callers.
 func (s *eventStore) appendJSON(ev protocol.EventJSON) bool {
 	return s.enqueue(historyAppend{event: ev}) == nil
 }
@@ -228,14 +219,10 @@ func (s *eventStore) recentSnapshot() []protocol.EventJSON {
 	return out
 }
 
-// run drains the append channel to disk until Stop() is called. One event per
-// line, flushed per write (dwell events are rare; latency matters more than
-// throughput). It intentionally runs off its OWN stop signal, not the process
-// shutdown context, so the store keeps accepting amendments while the pin
-// workers are still finishing; Stop() is called AFTER those workers drain (see
-// main), guaranteeing the last worker's Append survives to disk. On stop it
-// performs a final synchronous drain of the buffered channel, then closes
-// s.done. Safe to call once; run is started on its own goroutine.
+// run writes queued events to disk, one per line, until Stop(). It uses its
+// own stop signal rather than the process context so it accepts amendments
+// until main stops it after the pin workers drain. On stop it drains the
+// channel synchronously and closes s.done.
 func (s *eventStore) run() {
 	defer close(s.done)
 	for {
@@ -568,15 +555,10 @@ func historySink(s historyStore) dwellfsm.MachineSink {
 	return dwellfsm.MachineSinkFunc(s.Append)
 }
 
-// runEventServer serves the event feed on addr and blocks until ctx is
-// cancelled. It composes the vendored eventfeed handler (GET
-// /api/events/stream + GET /healthz) with this package's durable history route
-// (GET /api/events/history), so a single :9093 listener fronts both the live
-// SSE feed and the persisted history the dashboard's History tab reads.
-//
-// eventfeed.Run cannot be extended in place (its mux is private to the vendored
-// package), so this reimplements the same listen/shutdown shape and mounts the
-// vendored handler under the additional route.
+// runEventServer serves the event feed (GET /api/events/stream, /healthz) and
+// the history, snooze, zone and clip routes on one listener until ctx is
+// cancelled. eventfeed's mux is private, so this reimplements its
+// listen/shutdown shape and mounts its handler.
 func runEventServer(ctx context.Context, log *slog.Logger, addr string, hub *eventfeed.Hub, store historyStore, metrics *notifierMetrics, snooze *snoozeHandlers, feed *feedWatcher, zonesAPI *zoneAPI, asymmetricShadow *asymmetricEMAShadow, observationRuntime *motorcycleObservationRuntime, eventsDir string, historyV2Enabled bool, historyV2Token string) {
 	mux := http.NewServeMux()
 	// Override the vendored process-only health endpoint with end-to-end detector

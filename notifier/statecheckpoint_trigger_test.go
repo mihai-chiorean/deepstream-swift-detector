@@ -1,21 +1,15 @@
-// statecheckpoint_trigger_test.go — the transition-
-// triggered, frame-boundary coalescing saver at the unchanged 500 ms cadence.
+// statecheckpoint_trigger_test.go — the transition-triggered, frame-boundary
+// checkpoint saver.
 //
-// The capture/write split creates exactly three distinct crash points, and
-// each gets its own fault-injection test below:
+// The capture/write split has three crash points, each tested below:
 //
-//  1. kill BEFORE the boundary capture — the edge existed only in the mutated
-//     machines;
-//  2. kill AFTER capture and handoff to the writer but BEFORE its fsync — the
-//     edge existed in a snapshot that never became durable;
-//  3. kill AFTER fsync completion.
+//  1. kill before the boundary capture;
+//  2. kill after handoff to the writer but before its fsync;
+//  3. kill after fsync.
 //
-// Points 1 and 2 must both restore the prior on-disk checkpoint's PRE-EDGE
-// state (or cold-rebaseline when none is admissible); only point 3 restores
-// the edge. The process kill is simulated by simply constructing a fresh
-// harness against the same checkpoint path: nothing the dead process held in
-// memory (dirty flag, pending capture, unflushed write) survives, exactly as
-// with a real SIGKILL.
+// Points 1 and 2 must restore the previous checkpoint's pre-edge state (or
+// start cold); only point 3 restores the edge. A kill is simulated by building
+// a fresh harness against the same checkpoint path.
 package main
 
 import (

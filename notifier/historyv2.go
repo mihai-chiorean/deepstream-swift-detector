@@ -1,8 +1,8 @@
 // historyv2.go exposes the immutable SQLite source-sync surface consumed by
 // builder-side projections and optional derivatives. Its
 // revision-ordered page is not the occurrence-ordered mobile inbox.
-// It is deliberately additive and dark by default: the legacy history route
-// and the JSONL default do not pass through any of this code.
+// It is off by default; the original history route and the JSONL backend do
+// not use any of this code.
 package main
 
 import (

@@ -265,8 +265,8 @@ func TestFoldByID_OverlayOnlyNonEmpty(t *testing.T) {
 	}
 }
 
-// TestSortNewestFirst_NanosecondOrdering guards the exact bug a lexical string
-// sort has: "…00Z" sorts AFTER the strictly-later "…00.5Z" as strings, but the
+// TestSortNewestFirst_NanosecondOrdering guards against lexical
+// ordering: "…00Z" sorts AFTER the strictly-later "…00.5Z" as strings, but the
 // half-second-later record must come first when sorted newest-first by time.
 func TestSortNewestFirst_NanosecondOrdering(t *testing.T) {
 	base := time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC)

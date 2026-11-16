@@ -82,7 +82,7 @@ func sqliteCount(t *testing.T, s *sqliteEventStore, query string, args ...any) i
 	return n
 }
 
-// --- Stage 0 driver acceptance checks ---
+// --- driver checks ---
 
 func TestSQLiteHistory_DriverPragmas(t *testing.T) {
 	s := newSQLiteTestStoreStopped(t)
@@ -638,7 +638,7 @@ func TestSQLiteHistory_StopRejectsLateAppendsAndDrainsAccepted(t *testing.T) {
 }
 
 // TestSQLiteHistory_ShutdownOrdering_PinnerBeforeStore reproduces main's
-// pinner-before-store ordering (FINDING #4) against the SQLite backend: a pin
+// pinner-before-store ordering against the SQLite backend: a pin
 // worker's amendment queued during the drain window must be committed by
 // Stop's final batch.
 func TestSQLiteHistory_ShutdownOrdering_PinnerBeforeStore(t *testing.T) {
@@ -857,8 +857,8 @@ func TestResolveHistoryBackend_UnknownFallsBackToJSONL(t *testing.T) {
 	}
 }
 
-// --- review follow-ups (#179): failed-commit retention, cross-batch ordering,
-// --- false-404 window, clip-pin classification, schema version, footprint ---
+// --- failed-commit retention, cross-batch ordering, false-404 window,
+// --- clip-pin classification, schema version, footprint ---
 
 // TestSQLiteHistory_FailedCommitRetainsAlertsAndRetries proves the no-shed
 // guarantee covers transient commit failures: a failed transaction sheds
@@ -1084,8 +1084,7 @@ func TestSQLiteHistory_SchemaVersionGuard(t *testing.T) {
 	}
 }
 
-// TestSQLiteHistory_StorageStatsExposed: the footprint gauges answer the
-// journal/WAL byte-bound review follow-up.
+// TestSQLiteHistory_StorageStatsExposed checks the journal/WAL footprint gauges.
 func TestSQLiteHistory_StorageStatsExposed(t *testing.T) {
 	s := newSQLiteTestStore(t)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -1430,8 +1429,8 @@ func TestImportLostAlertsRecoversSpill(t *testing.T) {
 	}
 }
 
-// TestSQLiteHistory_CancelledStopRaceDefersWholeBatch pins the shutdown race
-// fixed after review round 4: Stop() cancels the run-loop context, but select
+// TestSQLiteHistory_CancelledStopRaceDefersWholeBatch covers the shutdown
+// race: Stop() cancels the run-loop context, but select
 // can still hand the writer a queued record over the closed stop channel. That
 // attempt fails on the already-cancelled context — evidence of the race, not
 // of a database rejection — so commitBatch (deferOnCancel=true) must return

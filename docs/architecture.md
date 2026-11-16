@@ -78,7 +78,7 @@ and GStreamer never waits on Swift.
 | `GlobalChangeGuard` | actor | The lighting-change episode state |
 | `DetectionBroadcaster` | actor | SSE client continuations. It encodes each frame once and fans it out |
 | `MQTTDetectionsPublisher` | actor | The MQTT connection, reconnect backoff, and the last published retained state |
-| `ReconnectGate` | actor | A process-wide "one rebuild at a time" lock |
+| `ReconnectGate` | actor | A process-wide rebuild lock. A waiter queued past the timeout is released without the lock at the next `release()` |
 | main detection loop | task | `for await frame in detectionStream`, the sole consumer of detections |
 
 The C/Swift lifetime rule: `Unmanaged.passRetained` when the pipeline starts.
@@ -94,8 +94,10 @@ never re-subscribe.
 
 All Swift targets build in Swift 6 language mode. The places that opt out of
 checking are a few commented `@unchecked Sendable` classes and one
-diagnostic counter. The classes are the two stream bridges that a C thread
-holds, plus a few lock-guarded helpers such as the frame watchdog.
+`nonisolated(unsafe)` log counter that the streaming thread increments without
+synchronization. The classes are the two stream bridges that a C thread holds,
+`Mutex`-guarded helpers such as the frame watchdog, and `ReconnectDebounce`,
+which has no lock and relies on its one owning reader not overlapping calls.
 
 ## Data flow
 
@@ -138,7 +140,7 @@ holds, plus a few lock-guarded helpers such as the frame watchdog.
 
 Back-to-back pipeline rebuilds on an 8 GB unified-memory Orin can allocate a
 second set of inference buffers before the first is reclaimed. This is why
-rebuilds are debounced and serialized rather than simply retried.
+rebuilds are debounced and gated rather than simply retried.
 
 ## Build and runtime image
 

@@ -1,19 +1,16 @@
 import Foundation
 
-/// Owned luma from the detector's existing 320x180 motion tap. The C callback
-/// copies only the periodic samples used for registration, never every frame.
+/// Owned luma from the 320x180 motion tap. The C callback copies only the
+/// sampled frames, not every frame.
 public struct SceneLumaFrame: Sendable, Equatable {
     public let width: Int
     public let height: Int
     public let pixels: [UInt8]
     public let monotonicSeconds: Double
-    /// Fraction of the tap's pixels marked foreground by the existing EWMA
-    /// motion pass for this same frame. Image-quality observation uses it only
-    /// for whole-frame global-change classification and bounded diagnostics.
+    /// Foreground fraction from the EWMA motion pass on the same frame.
     public let foregroundFraction: Double
-    /// Owned binary EWMA foreground mask for the sparse image-quality sample.
-    /// Scene registration and offline luma-only callers leave this nil. The
-    /// mask is never serialized or published.
+    /// EWMA foreground mask for image-quality samples; nil for registration.
+    /// Never serialized.
     public let foregroundMask: [UInt8]?
 
     public init(
@@ -124,8 +121,8 @@ public struct SceneValiditySnapshot: Sendable, Codable, Equatable {
     }
 }
 
-/// Named matcher evidence is intentionally available only from the registration
-/// endpoint, not repeated on every 20 FPS detection SSE frame.
+/// Per-landmark evidence, served only by the registration endpoint rather
+/// than on every detection frame.
 public struct SceneLandmarkDiagnostic: Sendable, Codable, Equatable {
     public let name: String
     public let templateVariantID: String?
@@ -165,12 +162,11 @@ public struct SceneRegistrationReport: Sendable, Codable, Equatable {
     }
 }
 
-/// Periodic landmark registration using zero-normalized cross correlation.
-/// It deliberately fits only a coherent similarity transform. Small motion is
-/// applied immediately; an explicitly enabled bounded-recovery policy may also
-/// accept a larger stable transform after multiple high-confidence samples.
-/// Poor evidence (night/IR, occlusion, exposure transition) is `.suspect`,
-/// never mislabeled as a physical camera move.
+/// Periodic landmark registration by zero-normalized cross-correlation and a
+/// single similarity fit. Small motion is applied immediately; with automatic
+/// recovery enabled, a larger transform is accepted after several confident
+/// samples. Weak evidence (IR, occlusion, exposure change) is `.suspect`,
+/// never a camera move.
 public actor SceneValidityChecker {
     enum TranslationEvidence: Equatable {
         case belowThreshold
@@ -258,9 +254,7 @@ public actor SceneValidityChecker {
         )
     }
 
-    /// Request a detector-native luma observation without exposing the pipeline
-    /// reader to the HTTP layer. The caller polls registrationReport until the
-    /// monotonic sample timestamp advances.
+    /// The caller polls registrationReport until the sample timestamp advances.
     @discardableResult
     public func requestImmediateSample() -> Bool {
         guard let requestSample else { return false }
@@ -268,9 +262,8 @@ public actor SceneValidityChecker {
         return true
     }
 
-    /// Attach the motion-tap request callback after its pipeline reader exists.
-    /// Retry state lives in this actor so sample evaluation and ZoneSpec reload
-    /// cannot race scheduler observation or episode resets.
+    /// Called once the pipeline reader exists. Retry state lives in this actor
+    /// so evaluation and ZoneSpec reload cannot race it.
     public func configureRapidRechecks(
         requestSample: @escaping @Sendable () -> Void
     ) {
@@ -298,22 +291,17 @@ public actor SceneValidityChecker {
         }
     }
 
-    /// Stop delayed requests before pipeline teardown. The luma consumer is
-    /// cancelled and awaited before this is called, so no later evaluation can
-    /// start a new episode during shutdown.
+    /// Callers cancel and await the luma consumer first, so no evaluation can
+    /// start a new episode afterwards.
     public func cancelRapidRechecks() {
         resetRapidRecheckEpisode()
         requestSample = nil
     }
 
-    /// A new accepted revision is the manual recovery boundary. It replaces
-    /// templates and clears any invalid latch; the new scene remains suspect
-    /// until its first high-confidence sample validates the calibration.
+    /// A new revision is the manual recovery boundary: it clears any invalid
+    /// latch and stays suspect until a confident sample validates it.
     @discardableResult
     public func updateZoneSpec(_ updated: SceneZones) -> SceneValiditySnapshot {
-        // A revision is a hard recovery boundary for both displacement and
-        // rapid-confirmation state. Cancel the old delayed request before the
-        // cached frame is evaluated against the new templates.
         resetRapidRecheckEpisode()
         zones = updated
         templates = Self.makeTemplates(updated.spec)
@@ -330,14 +318,11 @@ public actor SceneValidityChecker {
             confidentLandmarks: 0,
             totalLandmarks: landmarkCount
         )
-        // Hot reload must not pause alerts until the next five-minute periodic
-        // sample. Re-evaluate the most recent owned luma sample immediately
-        // against the newly pinned landmarks/templates.
+        // Re-evaluate the last sample now rather than leaving alerts paused
+        // until the next periodic sample.
         if let lastFrame {
             _ = evaluateFrame(lastFrame)
         }
-        // Cached-frame reload results follow the exact same observation path
-        // as periodic/on-demand frames, but with a fresh attempt budget.
         observeRapidRecheck(current)
         return current
     }
@@ -467,12 +452,9 @@ public actor SceneValidityChecker {
             return current
         }
 
-        // Residual is the maximum landmark error after the fitted transform.
-        // Treat [magnitude-residual, magnitude+residual] as a conservative
-        // evidence interval. A straddling point estimate below the boundary
-        // clears a prior wobble; a point estimate at/above it gets one valid
-        // hysteresis sample, then advances the normal sustain streak. This
-        // prevents both a one-sample gate flap and indefinite valid masking.
+        // Treat magnitude ± residual as the evidence interval. When it
+        // straddles the threshold, an estimate at or above it gets one valid
+        // hysteresis sample before the sustain streak advances.
         let translationEvidence = Self.translationEvidence(
             magnitude: magnitude,
             residual: residual,
@@ -487,11 +469,9 @@ public actor SceneValidityChecker {
             scale: scale,
             maxResidual: residual
         )
-        // Recovery is also the explicit admission path for a coherent fit whose
-        // transform is geometrically small but whose residual exceeds the
-        // ordinary half-band ceiling. Without this term, harmless scale jitter
-        // around maxScaleDelta can reset a recovery streak even though the same
-        // landmarks and transform remain inside every recovery bound.
+        // A small transform whose residual exceeds the ordinary ceiling is
+        // still admitted through recovery; otherwise scale jitter near
+        // maxScaleDelta would reset a recovery streak.
         let outsideSmallRegistration = rotationOrScale
             || confirmedMagnitude >= c.smallTranslationMaxPx
             || residual > ordinaryResidualLimit
@@ -499,10 +479,8 @@ public actor SceneValidityChecker {
             && outsideSmallRegistration
             && residual <= admittedResidualLimit
 
-        // Ordinary small registration keeps the historical half-safe-band
-        // residual ceiling. Bounded recovery has a separate explicit ceiling
-        // because a larger camera move naturally amplifies landmark error, but
-        // it still stays fail-closed above that configured bound.
+        // Recovery has its own, looser residual ceiling because a larger move
+        // amplifies landmark error. Above it, fail closed.
         if residual > ordinaryResidualLimit && !recoveryAdmitsResidual {
             displacementStreak = 0
             recoveryCandidate = nil
@@ -616,18 +594,14 @@ public actor SceneValidityChecker {
             recoveryCandidate = nil
             recoveryStreak = 0
             acceptedRecovery = nil
-            // Returning to any admitted ordinary registration is a complete
-            // recovery boundary. Do not let an older out-of-bounds observation
-            // turn later weak evidence into manual_recalibration_required.
+            // Ordinary registration clears the invalid latch, so later weak
+            // evidence cannot become manual_recalibration_required.
             invalidRevision = nil
         }
 
-        // A residual-only candidate is not ordinary valid evidence. If it
-        // failed the stricter recovery policy (for example, only three inliers
-        // when recovery requires four), keep the spatial gate closed instead
-        // of falling through to the ordinary translation state machine. More
-        // severe translation/rotation/scale violations retain their dedicated
-        // invalid or sustained-confirmation paths below.
+        // A residual-only candidate that failed the recovery policy keeps the
+        // spatial gate closed instead of falling through to the ordinary
+        // translation state machine.
         if residual > ordinaryResidualLimit,
            !rotationOrScale,
            confirmedMagnitude < c.smallTranslationMaxPx {
@@ -808,9 +782,7 @@ public actor SceneValidityChecker {
         }
     }
 
-    /// Single observation path for periodic frames, on-demand frames, and a
-    /// cached frame re-evaluated during ZoneSpec reload. Actor isolation makes
-    /// the result transition and attempt-budget mutation one transaction.
+    /// The one observation path for periodic, on-demand and reload samples.
     func observeRapidRecheck(_ snapshot: SceneValiditySnapshot) {
         let needsConfirmation = snapshot.level == .suspect
             || snapshot.reason == "translation_boundary_hysteresis"
@@ -830,9 +802,8 @@ public actor SceneValidityChecker {
         pendingRecheckToken = token
         let delay = recheckDelay
         let sleeper = recheckSleeper
-        // A stored task is required for a cancellable debounce. It holds only
-        // the delay and a weak actor reference; the actor owns and cancels the
-        // sole pending task at stable state, reload, and shutdown boundaries.
+        // At most one pending task; the actor cancels it on a stable state,
+        // reload, or shutdown.
         pendingRecheckTask = Task { [weak self] in
             do {
                 try await sleeper(delay)
@@ -988,9 +959,8 @@ public actor SceneValidityChecker {
         }
     }
 
-    /// Choose one appearance per physical landmark. A passing variant always
-    /// beats a non-passing variant; otherwise the higher NCC score wins. The
-    /// variant id breaks exact ties so selection is deterministic.
+    /// A passing variant beats a failing one, then the higher NCC score wins;
+    /// the variant id breaks ties.
     private static func bestAppearanceMatch(
         _ candidates: [(match: Match, template: Template)]
     ) -> (match: Match, template: Template)? {

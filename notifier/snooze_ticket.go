@@ -1,19 +1,13 @@
 // snooze_ticket.go — short-lived signed action tickets for the ntfy button.
 //
-// The "It's me — riding out" button URL travels through a public ntfy topic
-// (ntfy.sh topics are world-readable). A REUSABLE capability token in that URL
-// is therefore exposed to anyone who can read the topic, who could replay it to
-// suppress alerts indefinitely. So instead of a static capability the notifier
-// mints a fresh, short-lived HMAC-signed TICKET per push:
+// The snooze button URL crosses a public ntfy topic, so it must not carry a
+// reusable capability. Each push gets a fresh HMAC-signed ticket:
 //
 //	v1.<exp_unix>.<nonce_hex>.<hmac_hex>
 //	hmac = HMAC-SHA256(secret, "v1." + exp + "." + nonce)
 //
-// The proxy verifies the signature + expiry before forwarding (see the mirror
-// implementation in the optional dashboard proxy, not part of this repo). A ticket read off the
-// public topic is useless after its short TTL — capping the exposure window to
-// minutes rather than indefinitely. (Single-use — a used-nonce store — is the
-// remaining hardening; expiry alone already closes the indefinite-replay hole.)
+// The proxy (not part of this repo) verifies signature and expiry before
+// forwarding. Tickets are not single-use; expiry bounds replay to the TTL.
 package main
 
 import (

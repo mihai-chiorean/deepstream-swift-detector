@@ -106,15 +106,9 @@ func loadSecure(path string) ([]byte, error) {
 }
 
 // saveSecure is the plain atomic writer: randomized exclusive temp at 0600,
-// write, fsync file, rename over the target, fsync directory.
-//
-// The temp name randomization (os.CreateTemp, O_EXCL under the hood) is a
-// crash-safety requirement, not hygiene: a kill between create and rename
-// leaves the temp file behind, and with a FIXED temp name every subsequent
-// save would then fail on the O_EXCL collision — one crash converting into
-// permanent checkpoint loss. With randomized names, residue is inert and the
-// next save always gets a fresh name (the death-injection tests pin
-// exactly this).
+// write, fsync file, rename over the target, fsync directory. The temp name
+// must be random: with a fixed name, a crash between create and rename would
+// make every later O_EXCL create fail.
 func saveSecure(path string, payload []byte) error {
 	if err := validateCheckpointPath(path); err != nil {
 		return err

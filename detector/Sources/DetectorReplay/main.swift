@@ -183,10 +183,8 @@ struct DetectorReplay: ParsableCommand {
     gst_init(nil, nil)
     gst_update_registry()
 
-    // Construction stays inside the catch so a parse or probe-install failure
-    // still reaches sink.finish and retains a lossless=false footer. With no
-    // pipeline there are no streaming callbacks, so the drain is vacuously
-    // proven.
+    // Construct inside the do so a parse or probe failure still writes a
+    // lossless=false footer.
     var pipeline: ReplayPipeline?
     let terminal: ReplayPipelineTerminal
     do {
@@ -204,9 +202,8 @@ struct DetectorReplay: ParsableCommand {
     let drained =
       pipeline?.stop(timeoutNs: UInt64(drainTimeoutSeconds) * 1_000_000_000) ?? true
     guard DetectorReplayFinalizationPolicy.disposition(drainProven: drained) == .finalize else {
-      // The streaming callback may still own the writer lock or be using the
-      // private configs/registry. Do not finalize, rehash, release, or remove
-      // any of that state; process exit is the safe reclamation boundary.
+      // A streaming callback may still hold the writer or the temp files;
+      // leave everything for process exit to reclaim.
       preserveTemporaryDirectory = true
       throw DetectorReplayError.invalidEvidence(
         "pipeline NULL transition timed out; output is incomplete and has no footer; "
@@ -271,10 +268,9 @@ private struct ReplaySinkStorage {
   var finished = false
 }
 
-/// Synchronous pad-probe sink. Backpressure is intentional offline: a slow
-/// filesystem must slow the pipeline, never silently drop evidence. Progress
-/// and failure state use a separate mutex so the watchdog remains responsive
-/// while this callback is blocked in a write.
+/// Synchronous pad-probe sink: a slow filesystem slows the pipeline rather
+/// than dropping records. Progress has its own mutex so the watchdog stays
+/// responsive while a write blocks.
 private final class ReplaySink: @unchecked Sendable {
   private let handle: FileHandle
   private let output: DetectorReplayOutputCoordinator
@@ -375,11 +371,8 @@ private final class ReplaySink: @unchecked Sendable {
     timing: SEVFrameTiming,
     observer: inout TrackerShadowEvidenceObserver
   ) throws -> DetectionFrame {
-    // sev_nvds_flatten fills a fixed 300-slot buffer and stops silently at
-    // capacity, so a frame reporting exactly 300 objects cannot prove its
-    // list is complete — and both fresh-process runs would truncate
-    // identically, hiding the loss from the byte-identity gate. Fail closed
-    // at the cap.
+    // sev_nvds_flatten stops silently at its 300-slot buffer, so a full
+    // buffer may be truncated. Fail closed at the cap.
     guard count >= 0, count < 300 else {
       if count >= 300 {
         throw DetectorReplayError.invalidEvidence(
@@ -635,9 +628,8 @@ private final class ReplayPipeline {
     guard !stopped else { return teardownProven }
     stopped = true
     if let pipeline, sev_gst_set_null_and_wait(pipeline, guint64(timeoutNs)) == 0 {
-      // Deliberately retain the pipeline, probe, and callback context until
-      // process exit. An unproved drain is an admission failure; releasing
-      // these pointers could race a still-running streaming callback.
+      // Without a proven drain, releasing these could race a running
+      // callback; keep them until process exit.
       return false
     }
     if let tracker, probeID != 0 {

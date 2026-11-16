@@ -20,11 +20,9 @@ const (
 	defaultStateCheckpointPath     = "/data/notifier/state-v1.json"
 	defaultStateCheckpointInterval = restartcheckpoint.DefaultInterval
 	defaultStateCheckpointMaxAge   = restartcheckpoint.DefaultMaxAge
-	// stateCheckpointCoalesceWindow is the leading-edge
-	// coalescing: the first transition's frame boundary captures immediately;
-	// transitions inside the window after that capture fold into one follow-up
-	// capture at the first boundary past it. It is a capture-scheduling knob,
-	// not a semantic input, so it is deliberately NOT part of
+	// stateCheckpointCoalesceWindow: the first transition captures at its frame
+	// boundary; later transitions inside the window fold into one capture at the
+	// first boundary past it. Scheduling only, so not part of
 	// ProductionConfigSHA256.
 	stateCheckpointCoalesceWindow = time.Second
 )
@@ -33,12 +31,10 @@ var errCheckpointNotReady = errors.New("checkpoint state is not backed by a curr
 
 type notifierStateCheckpoint = restartstate.Snapshot
 
-// checkpointWriteTrigger carries the dirty flag from the
-// transition sites to the frame-boundary capture. The machine sinks fire with
-// scene.spatialMu held across the whole frame and the person-alert timer fires
-// on its own goroutine, so transition sites do only constant-time atomic stores
-// — never capture, marshal, or disk I/O. A synchronous save from a sink would
-// deadlock: checkpoint capture reacquires spatialMu.
+// checkpointWriteTrigger carries the dirty flag from transition sites to the
+// frame-boundary capture. Sinks run with spatialMu held and the person-alert
+// timer runs on its own goroutine, so marking is an atomic store only; a
+// synchronous save from a sink would deadlock on spatialMu.
 type checkpointWriteTrigger struct {
 	dirty   atomic.Bool
 	pending *atomic.Int64
@@ -144,9 +140,9 @@ func newStateCheckpointManager(
 		ConfidenceMin: cfg.ConfidenceMin, FeedDownAfter: cfg.FeedDownAfter,
 		CheckpointInterval: cfg.StateCheckpointInterval, CheckpointMaxAge: cfg.StateCheckpointMaxAge,
 	}
-	// Shadow remains checkpoint-compatible with today's authoritative legacy
-	// machine. Active binds the selected policy and exact classifier tuning so a
-	// one-switch rollback rejects snapshot-v2 state and cold-rebaselines.
+	// Shadow stays checkpoint-compatible with the plain bike machine. Active
+	// binds the policy and classifier tuning, so switching back rejects
+	// snapshot-v2 state and starts cold.
 	if observationRuntime != nil && observationRuntime.mode == motorcycleObservationModeActive {
 		runtimeSemantics.MotorcycleObservationMode = motorcycleObservationModeActive
 		runtimeSemantics.BikeAbsencePolicy = motorcycleObservationPolicy
@@ -232,12 +228,10 @@ func (m *stateCheckpointManager) saveNow(now time.Time) error {
 	})
 }
 
-// onFrameBoundary runs on the ingest goroutine immediately after
-// processSpatialFrame has released scene.spatialMu. When a transition marked
-// state dirty it takes the memory-only capture — briefly reacquiring
-// spatialMu, which is only safe here, at the frame boundary — and hands the
-// durable write + fsync to the checkpoint writer goroutine, keeping disk I/O
-// off the SSE/MQTT ingest path entirely.
+// onFrameBoundary runs on the ingest goroutine after spatialMu is released.
+// If a transition marked state dirty it takes the memory-only capture
+// (briefly reacquiring spatialMu) and hands the write and fsync to the writer
+// goroutine.
 func (m *stateCheckpointManager) onFrameBoundary() {
 	if m == nil || m.trigger == nil || !m.trigger.dirty.Load() {
 		return
@@ -373,9 +367,8 @@ func (m *stateCheckpointManager) writeDurable(pending pendingCheckpointWrite) er
 	return nil
 }
 
-// observeWriteLag records capture-time → fsync-completion latency. The Stage 4
-// write-lag gate reads these: the async completion window must not
-// exceed the loss window the old 500 ms cadence already accepted.
+// observeWriteLag records capture-time → fsync-completion latency, the
+// crash-loss window of the async checkpoint path.
 func (m *stateCheckpointManager) observeWriteLag(lag time.Duration) {
 	if m == nil || m.metrics == nil || lag < 0 {
 		return

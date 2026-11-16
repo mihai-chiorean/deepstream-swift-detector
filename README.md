@@ -52,75 +52,9 @@ model and data flow in more detail.
 
 ## What the Swift does
 
-If you want to read code, start with [docs/swift-tour.md](docs/swift-tour.md).
-It walks through six excerpts. In summary:
-
-- **C interop through module maps, no wrapper libraries.** GStreamer and
-  DeepStream come in through a compiled C target,
-  [`CGStreamer`](detector/Sources/CGStreamer/module.modulemap). A small shim,
-  [`nvds_shim.c`](detector/Sources/CGStreamer/nvds_shim.c), walks
-  `NvDsBatchMeta → NvDsFrameMeta → NvDsObjectMeta` and copies the fields Swift
-  needs into a flat, fixed-layout struct (`SEVDetection`), with
-  `_Static_assert`s on its size and offsets. Swift never touches a `GList`.
-- **`@_cdecl` callbacks from C into Swift.** The C motion detector
-  ([`sev_motion_diff.c`](detector/Sources/CGStreamer/sev_motion_diff.c)) runs on
-  the GStreamer streaming thread and calls Swift functions exported with C
-  linkage (`sev_motion_appsink_entry`, `sev_scene_luma_entry`, ...), defined in
-  [`GStreamerFrameReader.swift`](detector/Sources/Detector/GStreamerFrameReader.swift).
-  The Swift object behind the callback crosses as an opaque pointer via
-  `Unmanaged`, and teardown order guarantees it outlives the streaming thread.
-- **`AsyncStream` and actors.** Each callback copies what it needs into an
-  owned `Sendable` value and yields it into an `AsyncStream` with a
-  `.bufferingNewest` policy, so a slow consumer drops stale frames instead of
-  backpressuring GStreamer. The pipeline itself is owned by an actor
-  (`UnifiedPipelineReader`). Fan-out to SSE clients
-  ([`DetectionBroadcaster`](detector/Sources/Detector/DetectionBroadcaster.swift))
-  and MQTT publishing are actors too.
-- **Scene validity by landmark registration.**
-  [`SceneValidityChecker`](detector/Sources/DetectorCore/SceneValidityChecker.swift)
-  answers one question on a five-minute cadence: do the detection zones still
-  line up with the scene? It searches for 16×16 grayscale landmark templates
-  within about ±14 pixels of the 320×180 tap, scores them by normalized
-  cross-correlation, refines the best position to sub-pixel accuracy with a
-  parabolic fit, and fits a similarity transform (translation, rotation,
-  scale). The fit is RANSAC-style: every landmark pair proposes a hypothesis,
-  the one with the most inliers wins, and the worst residual is trimmed until
-  the rest agree. The result is `valid`, `suspect` or `invalid`. Small shifts
-  are applied automatically by mapping detections back into the zones'
-  reference coordinates. Too few confident landmarks (night IR, a parked car)
-  is `suspect`, never `invalid`. It is a pure-Swift actor with value-type
-  inputs and snapshots, and has no GStreamer dependency.
-- **[`GlobalChangeGuard`](detector/Sources/DetectorCore/GlobalChangeGuard.swift).**
-  When most of the luma tap turns foreground at once (an IR-cut flip at dusk, a
-  headlight sweep), that is a lighting change, not motion. The guard opens an
-  episode and holds it for two seconds after the frame settles, and every
-  detection frame published during an episode carries `"global_change": true`.
-- **Watchdogs and a reconnect gate.**
-  [`FrameLoopWatchdog`](detector/Sources/DetectorCore/FrameLoopWatchdog.swift)
-  catches the case where frames stop but nothing errors, and
-  [`CUDAWatchdog`](detector/Sources/DetectorCore/CUDAWatchdog.swift) catches a
-  poisoned CUDA context. Both exit with a known code so the container restarts.
-  [`ReconnectGate`](detector/Sources/DetectorCore/ReconnectGate.swift) and an
-  RTSP settle window keep transient relay errors from turning into back-to-back
-  pipeline rebuilds, which on an 8 GB unified-memory board can exhaust GPU
-  memory.
-- **[`DetectorReplay`](detector/Sources/DetectorReplay/main.swift).** A second
-  executable that pushes a recorded MP4 through the same
-  `nvstreammux → nvinfer → nvtracker → shim` chain as production (the
-  pipeline description is built by shared code) and writes one JSONL record
-  per decoded frame. Use it to test changes on recorded footage.
-- **Serving.** Hummingbird on SwiftNIO serves `/healthz`, Prometheus-style
-  `/metrics`, and an SSE detection stream
-  ([`HTTPServer.swift`](detector/Sources/Detector/HTTPServer.swift)).
-  [mqtt-nio](https://github.com/swift-server-community/mqtt-nio) publishes the
-  same frame bytes to MQTT
-  ([`MQTTDetectionsPublisher.swift`](detector/Sources/Detector/MQTTDetectionsPublisher.swift)),
-  with retained state topics and a last-will message.
-- **Swift 6 strict concurrency.** Every Swift target builds in Swift 6 language
-  mode. Where the compiler is told to trust the code, the reason is written
-  down. That is the case for a handful of `@unchecked Sendable` classes: the
-  stream bridges that a C thread holds, plus a few types such as the frame
-  watchdog that guard their own state with a lock.
+Start with [docs/swift-tour.md](docs/swift-tour.md). It walks through the C
+interop, the `@_cdecl` callbacks and their lifetimes, bounded `AsyncStream`s,
+actor and `Sendable` boundaries, scene registration and replay.
 
 ### What Swift does not do
 

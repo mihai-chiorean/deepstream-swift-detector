@@ -8,19 +8,12 @@ import (
 	"github.com/mihai-chiorean/dwellfsm"
 )
 
-// --- person-dwell robustness (flicker tolerance) ---
+// --- person-dwell robustness ---
 
-// personDwellCounts drives a fresh person machine (production config) through a
-// synthetic per-frame presence timeline at a fixed frame interval, using
-// deterministic timestamps so no real time passes. It returns how many
-// EventAbsent (person-left edges) and EventGone (PERSON_AT_BIKE triggers) the
-// machine emitted.
-//
-// present[i] is whether a person centroid was in the buffer zone on frame i;
-// the harness feeds the same binary indicator (present -> 1.0, empty -> 0.0)
-// the production onFrame does, so it exercises the real machine config
-// end-to-end. The EventAbsent count is the flicker signal: a machine that
-// thrashes on gaps emits many spurious ABSENT edges during genuine presence.
+// personDwellCounts drives a fresh person machine (production config) through
+// a per-frame presence timeline with deterministic timestamps and returns the
+// EventAbsent and EventGone counts. Spurious ABSENT edges during genuine
+// presence indicate thrashing.
 func personDwellCounts(t *testing.T, frameInterval time.Duration, present []bool) (absent, gone int) {
 	t.Helper()
 	sink := dwellfsm.MachineSinkFunc(func(e dwellfsm.Event) {
@@ -72,12 +65,9 @@ func TestPersonDwell_PresenceThenDepartureFires(t *testing.T) {
 }
 
 func TestPersonDwell_FlickeringPresenceDoesNotThrash(t *testing.T) {
-	// The core regression: a crouching person at ~70% per-frame recall with
-	// hard 2s occlusion gaps must NOT thrash the machine. With the old
-	// EMAAlpha=1.0 config every missed frame produced an ABSENT edge and reset
-	// the dwell window; with time-aware EMA smoothing the machine stays PRESENT
-	// throughout, so there are zero ABSENT edges while the person is there —
-	// and then exactly one clean ABSENT + a GONE once they finally leave.
+	// A crouching person at ~70% per-frame detection density with hard 2s
+	// gaps must not thrash: zero ABSENT edges while present, then exactly one
+	// ABSENT and a GONE after they leave.
 	const fps = 20
 	frameInterval := time.Second / fps
 
@@ -299,15 +289,7 @@ func TestCentroidIn_InsideAndOutside(t *testing.T) {
 }
 
 func TestCentroidIn_ConcavePolygon(t *testing.T) {
-	// L-shaped polygon: ensure ray-casting handles concavity.
-	//
-	//  (0,10)-----(5,10)
-	//    |          |
-	//    |  (5,5)---(10,5)
-	//    |    |      |
-	//  (0,0)-(5,0)-(10,0)
-	//
-	// Wait — for a valid L we need a single closed loop:
+	// L-shaped polygon (single closed loop):
 	//   (0,0) -> (10,0) -> (10,5) -> (5,5) -> (5,10) -> (0,10) -> close.
 	lshape := [][2]float64{
 		{0, 0}, {10, 0}, {10, 5}, {5, 5}, {5, 10}, {0, 10},

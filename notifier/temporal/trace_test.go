@@ -122,12 +122,9 @@ func TestTransitionCutPersistsEdgeBeforeAnyPeriodicWrite(t *testing.T) {
 }
 
 func TestRestartFixturesEquivalentUnderPeriodicAndTransitionCuts(t *testing.T) {
-	// Checkpoint equivalence hard gate: the committed fixtures must produce
-	// IDENTICAL green results whether the pre-crash cut is carried by the
-	// implicit 500 ms grid alone (the original materialization) or by the
-	// explicit pre-crash markers plus transition cuts alone (what survives
-	// the Stage 2b cadence change). Only then does a later floor change
-	// leave the fixtures meaningful without touching timelines or outputs.
+	// The fixtures must pass identically whether the pre-crash cut comes from
+	// the periodic 500 ms grid alone or from the explicit markers plus
+	// transition cuts alone, so a cadence change cannot invalidate them.
 	paths, err := filepath.Glob(filepath.Join("testdata", "restart-*.jsonl"))
 	if err != nil {
 		t.Fatal(err)

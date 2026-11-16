@@ -163,11 +163,9 @@ func DefaultConfig() Config {
 		MinDetectorTrackerBBoxIoU:  0.50,
 		MinOccluderIntersection:    0.15,
 		MaxTrackerPredictionFrames: 10,
-		// Calibrated two seconds at the production 20 FPS contract over
-		// the false-occlusion incident, two full-tail departures, and the
-		// uncover/pedestrian negative. Shadow expiry alone remains insufficient:
-		// every frame in this window must also be inference-complete,
-		// metadata-complete, and free of the trusted shadow and an occluder.
+		// Two seconds at 20 FPS. Every frame in the window must also be
+		// inference-complete, metadata-complete, and free of the trusted
+		// shadow and any occluder.
 		ClearViewFrames: 40,
 	}
 }

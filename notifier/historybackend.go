@@ -1,12 +1,7 @@
 // historybackend.go — the durable event-history backend seam.
 //
-// EVENTS_HISTORY_BACKEND selects the storage engine behind the notifier's
-// durable event history: "jsonl" (the default — the existing append-only JSONL
-// store in history.go, byte-for-byte unchanged) or "sqlite" (the WAL-mode
-// SQLite store in historydb.go). Every consumer — the machine sinks, the clip
-// pinner, the feed/scene gates, the HTTP routes, and the metrics refresher —
-// speaks the historyStore interface, so the engines swap without touching the
-// alert path.
+// EVENTS_HISTORY_BACKEND selects "jsonl" (default, history.go) or "sqlite"
+// (historydb.go). Every consumer uses the historyStore interface.
 package main
 
 import (
@@ -37,18 +32,15 @@ func resolveHistoryBackend(v string) string {
 	return historyBackendJSONL
 }
 
-// historyStore is the durable event-history surface the rest of the notifier
-// consumes. Two implementations exist during the JSONL → SQLite migration:
+// historyStore is the durable event-history surface:
 //
-//   - *eventStore (history.go): the JSONL log + query-time fold. Default.
-//   - *sqliteEventStore (historydb.go): SQLite WAL, materialized fold,
-//     alert-class no-shed admission.
+//   - *eventStore (history.go): JSONL log with a query-time fold. Default.
+//   - *sqliteEventStore (historydb.go): SQLite WAL with a materialized fold.
 //
-// The contract every implementation must keep: Append is O(1) and never blocks
-// the caller (the FSM/SSE hot path); appendJSONDurable reports the actual disk
-// outcome within the caller's context so the description PATCH ack stays
-// durable-or-retryable; Stop() is an admission barrier followed by a final
-// synchronous drain (callers order it AFTER every Append-ing worker quiesces).
+// Contract: Append is O(1) and never blocks the ingest path;
+// appendJSONDurable reports the actual commit outcome within ctx; Stop() closes
+// admission and then drains synchronously (call it after every appending
+// worker has stopped).
 type historyStore interface {
 	// Append queues an event for durable persistence. Non-blocking, best-effort.
 	Append(e dwellfsm.Event)

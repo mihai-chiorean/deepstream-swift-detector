@@ -5,7 +5,6 @@ import Synchronization
 /// Identifies a unique time series by metric name and a sorted set of label pairs.
 struct MetricKey: Hashable, Sendable {
     let name: String
-    /// Label pairs stored as sorted (key, value) tuples for stable rendering.
     let labels: [(key: String, value: String)]
 
     init(name: String, labels: [String: String]) {
@@ -13,7 +12,6 @@ struct MetricKey: Hashable, Sendable {
         self.labels = labels.sorted { $0.key < $1.key }
     }
 
-    // Manual Hashable so the tuple array hashes correctly.
     func hash(into hasher: inout Hasher) {
         hasher.combine(name)
         for pair in labels {
@@ -30,7 +28,6 @@ struct MetricKey: Hashable, Sendable {
         return true
     }
 
-    /// Renders `{key="value",...}` or empty string when there are no labels.
     func labelString() -> String {
         guard !labels.isEmpty else { return "" }
         let pairs = labels.map { "\($0.key)=\"\($0.value)\"" }.joined(separator: ",")
@@ -134,7 +131,6 @@ struct HistogramMetric: Sendable {
 // MARK: - Registry state (all mutable state behind a Mutex)
 
 private struct RegistryState: Sendable {
-    /// Ordered list of descriptors so render output is deterministic.
     var descriptorOrder: [String] = []
     var descriptors: [String: MetricDescriptor] = [:]
 
@@ -145,11 +141,8 @@ private struct RegistryState: Sendable {
 
 // MARK: - MetricsRegistry
 
-/// A self-contained, Prometheus-compatible metrics registry.
-///
-/// All metric handles returned by this registry are safe to use from any
-/// concurrency domain. The registry uses a `Mutex` so that reads and writes
-/// are atomic without requiring actor hops.
+/// Prometheus-compatible registry. All state sits behind one `Mutex`, so
+/// handles can be used from any isolation domain without an actor hop.
 final class MetricsRegistry: Sendable {
     private let state: Mutex<RegistryState>
 
@@ -257,11 +250,8 @@ final class MetricsRegistry: Sendable {
 
     // MARK: Prometheus text exposition
 
-    /// Renders the full Prometheus text format.
-    /// Designed to be cheap: one lock acquisition to snapshot state, then
-    /// string building outside the lock.
+    /// Snapshots state under one lock, then formats outside it.
     func render() -> String {
-        // Snapshot everything under a single lock.
         let (order, descriptors, gauges, counters, histograms): (
             [String],
             [String: MetricDescriptor],
@@ -273,7 +263,6 @@ final class MetricsRegistry: Sendable {
         }
 
         var output = ""
-        // Reserve a reasonable capacity to avoid repeated reallocations.
         output.reserveCapacity(4096)
 
         for name in order {
@@ -360,20 +349,14 @@ final class MetricsRegistry: Sendable {
 
 // MARK: - Pre-defined detector metrics
 
-/// Shared registry for the DeepStream detector process.
 let metrics = MetricsRegistry()
 
-// MARK: Latency histogram bucket definition
-
-// End-to-end pipeline latency on a live RTSP source can span a wide range
-// (RTP timestamps may predate the pipeline's base_time by seconds). Wide
-// bucket set so the histogram captures both realistic per-frame jitter and
-// clock-skew-inflated absolute figures.
+// Wide buckets: RTP timestamps on a live source can predate the pipeline's
+// base_time by seconds, which inflates absolute latency figures.
 private let latencyBuckets: [Double] = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000]
 
 // MARK: Gauge metrics
 
-/// Frames per second, per stream.
 func fpsGauge(stream: String) -> GaugeMetric {
     metrics.gauge(
         "deepstream_fps",
@@ -382,7 +365,6 @@ func fpsGauge(stream: String) -> GaugeMetric {
     )
 }
 
-/// Number of confirmed active tracks, per stream.
 func activeTracksGauge(stream: String) -> GaugeMetric {
     metrics.gauge(
         "deepstream_active_tracks",
@@ -391,7 +373,6 @@ func activeTracksGauge(stream: String) -> GaugeMetric {
     )
 }
 
-/// Number of confirmed active person tracks, per stream.
 func activePersonTracksGauge(stream: String) -> GaugeMetric {
     metrics.gauge(
         "deepstream_active_person_tracks",
@@ -400,9 +381,7 @@ func activePersonTracksGauge(stream: String) -> GaugeMetric {
     )
 }
 
-/// Number of records in DS7.1 shadow-list meta for one raw tracker state.
-/// `state` is one of the four fixed TRACKER_STATE names; track IDs are never
-/// metric labels.
+/// `state` is one of the four TRACKER_STATE names; track IDs are never labels.
 func trackerShadowTracksGauge(stream: String, state: String) -> GaugeMetric {
     metrics.gauge(
         "deepstream_tracker_shadow_tracks",
@@ -411,13 +390,11 @@ func trackerShadowTracksGauge(stream: String, state: String) -> GaugeMetric {
     )
 }
 
-/// GPU memory usage in megabytes (no stream label).
 let gpuMemoryMB: GaugeMetric = metrics.gauge(
     "deepstream_gpu_memory_mb",
     help: "GPU memory usage in megabytes"
 )
 
-/// Whether the MQTT dual-publish session is currently connected.
 /// 0 while disabled, disconnected, or between reconnect attempts.
 let mqttConnectedGauge: GaugeMetric = metrics.gauge(
     "detector_mqtt_connected",
@@ -488,7 +465,6 @@ let imageQualityEpisodesCounter = metrics.counter(
 
 // MARK: Counter metrics
 
-/// Total detection events, per stream and object class.
 func detectionsTotalCounter(stream: String, class_: String) -> CounterMetric {
     metrics.counter(
         "deepstream_detections_total",
@@ -497,7 +473,6 @@ func detectionsTotalCounter(stream: String, class_: String) -> CounterMetric {
     )
 }
 
-/// Total frames processed, per stream.
 func framesProcessedCounter(stream: String) -> CounterMetric {
     metrics.counter(
         "deepstream_frames_processed_total",
@@ -506,11 +481,6 @@ func framesProcessedCounter(stream: String) -> CounterMetric {
     )
 }
 
-/// Total pipeline reconnect cycles, per stream.
-///
-/// Incremented each time the detector recovers from an upstream EOS or
-/// pipeline error. Monotonically increasing; use Prometheus rate() to
-/// detect active reconnect storms.
 func reconnectsTotalCounter(stream: String) -> CounterMetric {
     metrics.counter(
         "deepstream_reconnects_total",
@@ -519,8 +489,7 @@ func reconnectsTotalCounter(stream: String) -> CounterMetric {
     )
 }
 
-/// Frames by authoritative shadow-list metadata availability. The finite
-/// availability label set is available|missing|malformed|truncated.
+/// `availability` is one of available|missing|malformed|truncated.
 func trackerShadowMetaFramesCounter(stream: String, availability: String) -> CounterMetric {
     metrics.counter(
         "deepstream_tracker_shadow_meta_frames_total",
@@ -529,8 +498,7 @@ func trackerShadowMetaFramesCounter(stream: String, availability: String) -> Cou
     )
 }
 
-/// Dark raw-RTP correlation observer results. The finite reason set is intentionally a
-/// label; RTP timestamp and SSRC never become metric labels.
+/// The reason set is finite; RTP timestamp and SSRC are never labels.
 func rawRTPCorrelationFramesCounter(
     stream: String,
     status: String,
@@ -543,34 +511,24 @@ func rawRTPCorrelationFramesCounter(
     )
 }
 
-/// Total audit-log write failures (write(2) returning -1).
-///
-/// Any non-zero value means the fd was bad at some point; the first increment
-/// captures the errno in the log. Use this as the primary alert signal for
-/// the silent-wedge bug (investigation 2026-04-29).
+/// Non-zero means the audit log stopped writing; the first failure logs errno.
 let auditWritesFailedCounter: CounterMetric = metrics.counter(
     "detector_audit_writes_failed_total",
     help: "Total TriggerAuditLog write(2) failures; non-zero means the log wedged"
 )
 
-/// Frames published to the MQTT detections topic (MQTT dual-publish).
-/// Compare against deepstream_frames_processed_total for the dual-stream
-/// frameNum-set comparison named in Phase 1.
+/// Compare with deepstream_frames_processed_total to see MQTT-leg loss.
 let mqttPublishedCounter: CounterMetric = metrics.counter(
     "detector_mqtt_published_total",
     help: "Detection frames published to the MQTT detections topic"
 )
 
-/// Frames shed by the MQTT leg: buffer overflow while the publisher was
-/// behind (bufferingNewest(4)), or a publish that failed mid-session. The SSE
-/// path is unaffected either way.
+/// MQTT-leg drops only; the SSE path is unaffected.
 let mqttDroppedCounter: CounterMetric = metrics.counter(
     "detector_mqtt_dropped_total",
     help: "Detection frames dropped by the MQTT publisher (buffer overflow or failed publish)"
 )
 
-/// MQTT sessions re-established after the first successful connect.
-/// Monotonically increasing; use rate() to spot broker flapping.
 let mqttReconnectsCounter: CounterMetric = metrics.counter(
     "detector_mqtt_reconnects_total",
     help: "MQTT publisher sessions re-established after the first connect"
@@ -578,7 +536,6 @@ let mqttReconnectsCounter: CounterMetric = metrics.counter(
 
 // MARK: Histogram metrics
 
-/// nvstreammux latency in milliseconds (buffer batching), per stream.
 func streammuxLatencyHistogram(stream: String) -> HistogramMetric {
     metrics.histogram(
         "deepstream_streammux_latency_ms",
@@ -588,7 +545,6 @@ func streammuxLatencyHistogram(stream: String) -> HistogramMetric {
     )
 }
 
-/// nvinfer latency in milliseconds (letterbox + DNN forward pass), per stream.
 func inferenceLatencyHistogram(stream: String) -> HistogramMetric {
     metrics.histogram(
         "deepstream_inference_latency_ms",
@@ -598,7 +554,6 @@ func inferenceLatencyHistogram(stream: String) -> HistogramMetric {
     )
 }
 
-/// Frame decode latency in milliseconds, per stream.
 func decodeLatencyHistogram(stream: String) -> HistogramMetric {
     metrics.histogram(
         "deepstream_decode_latency_ms",
@@ -608,7 +563,6 @@ func decodeLatencyHistogram(stream: String) -> HistogramMetric {
     )
 }
 
-/// Pre-processing latency in milliseconds, per stream.
 func preprocessLatencyHistogram(stream: String) -> HistogramMetric {
     metrics.histogram(
         "deepstream_preprocess_latency_ms",
@@ -618,7 +572,6 @@ func preprocessLatencyHistogram(stream: String) -> HistogramMetric {
     )
 }
 
-/// Post-processing latency in milliseconds, per stream.
 func postprocessLatencyHistogram(stream: String) -> HistogramMetric {
     metrics.histogram(
         "deepstream_postprocess_latency_ms",
@@ -628,9 +581,6 @@ func postprocessLatencyHistogram(stream: String) -> HistogramMetric {
     )
 }
 
-/// Inter-frame interval in milliseconds, per stream.
-/// NOTE: this measures the wall-clock gap between consecutive probe callbacks,
-/// NOT glass-to-glass latency; use a physical clock for real end-to-end measurement.
 func interFrameIntervalHistogram(stream: String) -> HistogramMetric {
     metrics.histogram(
         "deepstream_inter_frame_interval_ms",

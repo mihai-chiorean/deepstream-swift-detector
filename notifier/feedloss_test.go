@@ -105,7 +105,7 @@ func waitFeedFire(t *testing.T, ch <-chan dwellfsm.Event, timeout time.Duration)
 	}
 }
 
-// TestFeedDown_SuppressesGone is the core regression: a bike present when the
+// TestFeedDown_SuppressesGone: a bike present when the
 // feed dies must NOT fire a spurious BIKE_GONE. While frozen, onFrame drops every
 // frame, so the bike machine never receives the Update that would trip
 // DwellBeforeGone. We assert the frozen gate holds and a would-be-GONE frame is
@@ -199,8 +199,7 @@ func TestFeedRestore_RebaselinesNoSpuriousEvents(t *testing.T) {
 	}
 }
 
-// TestFrameArrival_ExpiredGapRebaselines is the regression for the bug where a
-// frame lands AFTER a >feedDownAfter gap but BEFORE the 5s monitor tick declares
+// TestFrameArrival_ExpiredGapRebaselines covers a frame that lands AFTER a >feedDownAfter gap but BEFORE the 5s monitor tick declares
 // the feed down. onFrameArrival must itself detect the expired gap, run the full
 // down→restore cycle (record the outage + rebaseline the machines) so the
 // arriving frame is processed against fresh machines — never a stale absentSince

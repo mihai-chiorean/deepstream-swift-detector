@@ -1,30 +1,23 @@
-// description.go — event description-update hooks for the on-device VLM sidecar.
+// description.go — description-update endpoints for the VLM sidecar.
 //
-// The VLM sidecar (built in parallel) watches the alert stream, generates a
-// natural-language description of each alert clip, and writes it back here. Two
-// endpoints on the same :9093 listener as the history/SSE feed:
+// The sidecar describes each alert clip and writes the text back through the
+// event server:
 //
 //   - PATCH /api/events/{event_id}/description — body {description, model,
-//     confidence?}. Appends an AMENDED history record (same event_id, kind,
-//     stream, and clip range as the newest record for that id) carrying the
-//     description in its metadata, and broadcasts the amended event on the SSE
-//     hub. The history endpoint already dedups by event_id keeping the newest
-//     record, so the append-a-correction pattern surfaces the description on the
-//     next /api/events/history read without a rewrite.
+//     confidence?}. Appends an amended record (same event_id, kind, stream and
+//     clip range as the newest record) carrying the description, and publishes
+//     it on the hub. History dedups by event_id, newest wins.
 //
-//   - GET /api/events/pending-description?since= — the sidecar's work queue: the
-//     alert-class events (person_at_bike, interaction_observed, legacy
-//     tamper_posture, and clip-bearing bike
-//     GONE) that still lack a description, newest-first, deduped by event_id.
+//   - GET /api/events/pending-description?since= — the sidecar's work queue:
+//     alert-class events without a description, newest first.
 //
-//   - PATCH /api/events/{event_id}/description-attempt — records one bounded
-//     failed attempt as retryable or failed. POST .../description/retry is the
-//     explicit operator reset for a terminal failed job.
+//   - PATCH /api/events/{event_id}/description-attempt — records one failed
+//     attempt as retryable or failed. POST .../description/retry resets a
+//     terminal failure.
 //
-// Both are read/append against the same JSONL store; neither touches the alert
-// hot path. Description writes receive a bounded acknowledgement from the
-// history writer, so 200 means the correction was synced and failures remain
-// retryable under the same stable event_id.
+// None of these touch the alert hot path. A 200 from a description write means
+// the history writer committed it; failures stay retryable under the same
+// event_id.
 package main
 
 import (
@@ -144,12 +137,9 @@ type interactionVerifierRequest struct {
 
 	// Verdict-confidence block (all-or-nothing). PDirect is the averaged
 	// p(direct) over the attempts, or the single-pass value when Escalated is
-	// false. VerdictConfidence is the describe worker's call on whether PDirect
-	// is decisive ("confident") or inside its uncertain band ("uncertain").
-	// Absent on legacy backends and old workers, which keep the likelihood-band
-	// status mapping. AttemptPDirect is optional: p(direct) of each attempt, in
-	// AttemptFrames order, kept so the escalation band can be re-fit on
-	// production events.
+	// false. VerdictConfidence is the worker's "confident" or "uncertain" call.
+	// Absent from older workers. AttemptPDirect optionally lists each
+	// attempt's p(direct) in AttemptFrames order.
 	PDirect           *float64  `json:"p_direct,omitempty"`
 	Escalated         *bool     `json:"escalated,omitempty"`
 	AttemptFrames     []int     `json:"attempt_frames,omitempty"`
@@ -302,18 +292,11 @@ func (r descriptionRequest) hasTamperAssessment() bool {
 
 func (r descriptionRequest) hasInteractionVerifier() bool { return r.InteractionVerifier != nil }
 
-// verifierStatus maps a completed verifier result to its status.
-//
-// With the verdict-confidence block the mapping is categorical and uses the
-// worker's own confident/uncertain call instead of re-thresholding the
-// likelihood: confident direct is supported, confident none is invalidated,
-// uncertain (and a confident "ambiguous") is unresolved. Without the block (old
-// records, the 0.8B and llama.cpp backends) it is the unchanged likelihood-band
-// rule in vlmAlertValidity.
-//
-// The thresholds behind verdict_confidence (direct at p >= 0.5, uncertain band
-// 0.1/0.9, escalation band 0.001/0.5) were fit on the 39 golden cases and must be
-// re-fit on the production-window dev split, separately for night/IR.
+// verifierStatus maps a completed verifier result to its status. With the
+// verdict-confidence block it uses the worker's own call: confident direct is
+// supported, confident none is invalidated, and uncertain or ambiguous is
+// unresolved. Without the block it falls back to the likelihood-band rule in
+// vlmAlertValidity.
 func verifierStatus(v *interactionVerifierRequest) string {
 	if !v.hasConfidence() {
 		return vlmAlertValidity(v.Evidence, v.Likelihood)
@@ -395,27 +378,16 @@ func descriptionAttempts(ev protocol.EventJSON) int {
 	return n
 }
 
-// foldByID merges the append-a-correction record stream into one record per
-// event_id. records must be in file (append) order, which is chronological — the
-// store only ever appends, so position is the authoritative ordering and we
-// never string-compare RFC3339Nano timestamps (which are not lexically ordered:
-// "…00Z" sorts after the strictly-later "…00.5Z").
+// foldByID merges the record stream into one record per event_id. records must
+// be in append order, which is chronological; timestamps are never
+// string-compared (RFC3339Nano is not lexically ordered).
 //
-// Merge semantics: the FIRST record for an id seeds identity (kind, stream, At,
-// indicators); each later record for that id overlays its non-empty metadata
-// keys onto the accumulator. This makes clip pins and description PATCHes
-// additive — a pin landing after a PATCH keeps the description, and a PATCH
-// after a pin keeps the clip range and the original alert/path markers —
-// instead of the newest partial snapshot clobbering the rest. The folded
-// record's At is advanced to the newest contributing record so "newest-first"
-// ordering still reflects the latest activity.
+// The first record for an id seeds identity; each later record overlays its
+// non-empty metadata keys, so clip pins and descriptions are additive in either
+// order. The folded At advances to the newest contributing record.
 //
-// Records with an empty event_id cannot be correlated, so each is kept as its
-// own singleton (never merged with another) under a synthetic per-position key —
-// legacy history records predating event_ids pass through unchanged.
-//
-// Returns the folded map plus its keys in first-seen order (so callers can
-// present a stable list without re-sorting an unordered map).
+// Records without an event_id stay singletons under a synthetic per-position
+// key. Keys are returned in first-seen order.
 func foldByID(records []protocol.EventJSON) (map[string]protocol.EventJSON, []string) {
 	out := make(map[string]protocol.EventJSON, len(records))
 	order := make([]string, 0, len(records))
@@ -892,13 +864,9 @@ func serveRetryDescriptionHandler(s historyStore, hub *eventfeed.Hub) http.Handl
 	}
 }
 
-// amendedToEvent builds the dwellfsm.Event the hub broadcasts from an amended
-// wire record. The hub re-marshals via protocol.ToEventJSON (which derives the
-// wire stream_id from the struct's StreamID), so the StreamID is resolved from
-// the record's stream string — otherwise the live broadcast would carry the
-// zero-value "/////" while history shows the real stream, two shapes for one
-// event_id. Only alert-class events reach here, so their stream is one of the
-// two known package streams.
+// amendedToEvent builds the hub event for an amended record. StreamID is parsed
+// from the record's stream string so the live broadcast carries the same
+// stream_id as history rather than the zero value.
 func amendedToEvent(ev protocol.EventJSON, now time.Time) dwellfsm.Event {
 	return dwellfsm.Event{
 		At:        now,

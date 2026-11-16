@@ -51,9 +51,8 @@ package struct RTSPSourceConfiguration: Equatable, Sendable {
         self.warnings = warnings
     }
 
-    /// Returns only the source/decode prefix through `tee name=t`. Everything
-    /// downstream of the tee is shared by both source modes, which is the
-    /// behavior the nvurisrcbin experiment is intended to prove.
+    /// The source/decode prefix through `tee name=t`; everything after the tee
+    /// is shared by both modes.
     package func pipelinePrefix(url: String) -> String {
         switch mode {
         case .legacy:

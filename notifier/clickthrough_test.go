@@ -1,12 +1,5 @@
-// clickthrough_test.go — the ntfy Click-header deep link.
-//
-// Every alert-class push (PERSON_AT_BIKE, INTERACTION_OBSERVED, BIKE_GONE) carries an
-// ntfy Click header pointing at the dashboard with ?event=<event_id> so tapping
-// the notification body deep-links to that exact event in the history view. The
-// event id MUST be the same id the durable history/JSONL records carry, so the
-// dashboard can find the row. These tests assert the header's presence and URL
-// shape at each of the three publish sites against a local httptest ntfy, plus
-// the clickURL builder's edge cases in isolation.
+// clickthrough_test.go — the ntfy Click-header deep link. Each alert-class push
+// must carry ?event=<event_id> with the same id the history record carries.
 package main
 
 import (
@@ -97,7 +90,7 @@ func assertClickForEvent(t *testing.T, name, dashboardBase string, emit ntfyEmit
 	case <-time.After(2 * time.Second):
 		t.Fatalf("%s never posted", name)
 	}
-	// Actions (the #84 ride-out button) must still be present alongside Click.
+	// Actions (the ride-out button) must still be present alongside Click.
 	select {
 	case a := <-actions:
 		if a == "" {

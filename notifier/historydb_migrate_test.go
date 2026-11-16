@@ -12,7 +12,7 @@ import (
 	"github.com/mihai-chiorean/edgelink/protocol"
 )
 
-// importFixture builds the Stage 1 golden fixture: originals, a pin amendment,
+// importFixture builds the import golden fixture: originals, a pin amendment,
 // a description amendment, a routine edge, and a legacy record with no
 // event_id, plus one malformed line the scanner must tolerate.
 func importFixture(t *testing.T, dir string) (string, []protocol.EventJSON) {

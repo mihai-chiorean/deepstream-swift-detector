@@ -68,7 +68,7 @@ func newSceneNtfyEmitter(cfg config) sceneNtfyEmitter {
 }
 
 var sceneStreamID = dwellfsm.StreamID{
-	CameraID: "driveway", ZoneID: "camera-alignment", ObjectClass: "camera",
+	CameraID: healthCameraID, ZoneID: "camera-alignment", ObjectClass: "camera",
 }
 
 // sceneGate is the fail-closed boundary between detector registration and all
@@ -197,12 +197,9 @@ func (g *sceneGate) allowFrame(z *loadedZones, validity *sceneValidityWire, now 
 			g.resetSpatialState()
 			g.restoreCleanupPending.Store(false)
 		}
-		// A probationary automatic-registration candidate is not evidence that the
-		// camera moved. Keep its fail-closed pause and diagnostic event above, but
-		// page only after the detector promotes exact-spec evidence to invalid.
-		// This deliberately keeps the existing spatial reset: the candidate is
-		// outside the safe transform band, so carrying zone-relative state across
-		// it could produce an alert against the wrong geometry.
+		// A probationary registration candidate is not evidence the camera
+		// moved: keep the pause and the spatial reset, but page only once the
+		// detector reports invalid.
 		if firstPhysical {
 			g.emit(now, "camera_scene_moved", reason, true)
 		}

@@ -146,13 +146,9 @@ func Decode(payload []byte, expected Binding, now time.Time, maxAge time.Duratio
 	return env.SavedAt, nil
 }
 
-// PrepareParent creates the checkpoint parent when absent and tightens it to
-// owner-only mode 0700 (checkpoints carry derived residential geometry). It
-// rejects filesystem-root or malformed parents as corrupt checkpoint paths.
-// The startup MkdirAll+Chmod replaced the retired dirfd-walk migration;
-// an existing 0755 directory still migrates
-// automatically, and an absent checkpoint after successful preparation
-// remains the normal ErrMissing restore outcome.
+// PrepareParent creates the checkpoint parent if absent and sets it to 0700
+// (checkpoints carry derived residential geometry). It rejects a filesystem
+// root or malformed parent as a corrupt checkpoint path.
 func PrepareParent(path string) error {
 	if err := prepareParent(path); err != nil {
 		return fmt.Errorf("%w: unsafe checkpoint parent: %v", ErrCorrupt, err)

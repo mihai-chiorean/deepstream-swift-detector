@@ -1,17 +1,10 @@
-// eventfeed.go — bridges dwellfsm events into the shared edgelink event feed.
+// eventfeed.go — bridges dwellfsm events into the edgelink event feed.
 //
-// The fan-out Hub, the SSE server, and the JSON wire shape now live in
-// github.com/mihai-chiorean/edgelink/eventfeed (extracted from this code; same
-// wire shape). The notifier keeps only the product-specific glue here:
-//
-//   - the per-machine stream identities (what each Machine watches), and
-//   - teeSink, which composes the notifier's ntfy sink with the hub sink so
-//     every event reaches BOTH the ntfy path AND the local SSE feed.
-//
-// Identity is no longer hand-stamped: each Machine is constructed with
-// dwellfsm.WithStreamID (see buildMachines in main.go), so the library stamps
-// StreamID + a deterministic EventID on every emitted event. The hub sink is
-// therefore a plain Hub.Publish — no manual StreamID/EventID computation.
+// The hub, SSE server and wire shape live in
+// github.com/mihai-chiorean/edgelink/eventfeed. This file holds the
+// per-machine stream identities and teeSink. Each Machine is built with
+// dwellfsm.WithStreamID, so the library stamps StreamID and a deterministic
+// EventID and the hub sink is a plain Hub.Publish.
 package main
 
 import (
@@ -25,13 +18,9 @@ import (
 // owns these identity values; the dwellfsm library does the stamping.
 // Empty TrackID = zone-level (not per-track).
 var (
-	// ObjectClass "motorcycle" intentionally kept unchanged after the 10→11 class split.
-	// Changing it would alter StreamID.Key() and break the deterministic EventID hash,
-	// invalidating any dashboard filters or stored event references keyed on the old value.
-	// The bike machine now feeds on BOTH covered_motorcycle (class 0) and
-	// uncovered_motorcycle (class 1) via isBikeClass() — but the zone/stream identity
-	// remains "motorcycle" for backward compatibility with the dashboard and notifier filters.
-	// If a rename is ever needed, treat it as a breaking schema migration with a cutover plan.
+	// ObjectClass stays "motorcycle" although both motorcycle classes feed the
+	// bike machine: renaming it would change StreamID.Key() and every
+	// deterministic EventID derived from it.
 	bikeStreamID   = presence.BikeStreamID
 	personStreamID = presence.PersonStreamID
 )

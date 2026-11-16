@@ -1,38 +1,17 @@
 // MQTTDetectionsPublisher.swift
-// dual-publish the detections stream to MQTT beside SSE.
+// Publishes the same encoded frames the SSE clients receive to MQTT
+// (enabled by DETECTIONS_MQTT=1). Topics under <prefix>:
 //
-// The detection loop's encoded frame string (DetectionBroadcaster.encodeFrame
-// output — the SAME bytes the SSE clients receive) is teed here and published
-// to the mosquitto broker on the Nano:
+//   detections            per-frame JSON, QoS 0, not retained
+//   state/scene_validity  retained, republished only on change
+//   state/image_quality   retained, republished only on change
+//   state/zones_ack       retained, republished only on change
+//   health/detector       retained "online" on connect; the LWT and a clean
+//                         shutdown both leave "offline" (a graceful DISCONNECT
+//                         discards the will, so shutdown publishes it itself)
 //
-//   sev/camera/detections            per-frame JSON, QoS 0, not retained
-//   sev/camera/state/scene_validity  retained; frame's scene_validity block,
-//                                     republished only when it changes
-//   sev/camera/state/image_quality   retained; observer-only view usability,
-//                                     republished only when it changes
-//   sev/camera/state/zones_ack       retained; exact ZoneSpec acknowledgement,
-//                                     republished only when it changes
-//   sev/camera/health/detector       retained "online" on connect; the LWT
-//                                     publishes retained "offline" on session
-//                                     death, and a clean shutdown publishes
-//                                     "offline" explicitly (a graceful MQTT
-//                                     DISCONNECT discards the will)
-//
-// Dark by default: nothing is constructed unless DETECTIONS_MQTT=1. The SSE
-// path is untouched either way.
-//
-// The detection loop NEVER blocks on the broker: `enqueue` is a nonisolated,
-// synchronous yield into an AsyncStream with .bufferingNewest(4) — the same
-// slow-consumer semantics the SSE path applies per client
-// (DetectionBroadcaster.subscribe) — so a stalled or absent broker only drops
-// stale frames. All connect/reconnect/publish awaiting happens on this actor's
-// own `run()` task, with capped exponential backoff (1 s → 30 s, mirroring the
-// notifier's reconnect policy).
-//
-// Health-topic semantics are deliberately thin: the LWT
-// is a faster *supplement* for consumers; the notifier's 30 s stale-frame
-// timer remains the liveness authority. No timestamps, no pipeline state —
-// just "online"/"offline".
+// The health topic supplements, but does not replace, the notifier's
+// stale-frame timer as the liveness signal.
 
 import DetectorCore
 import Logging
@@ -47,25 +26,10 @@ import NIOCore
 
 // MARK: - Config
 
-/// Env-driven configuration for the MQTT dual-publish leg.
-///
-///   DETECTIONS_MQTT    "1" enables the publisher (default: off — Phase 1 dark)
-///   MQTT_BROKER_HOST   broker host (default 127.0.0.1 — same-host mosquitto)
-///   MQTT_BROKER_PORT   broker port (default 1883)
-///   MQTT_TOPIC_PREFIX  topic prefix (default "sev/camera", i.e.
-///                      <prefix>/<camera>; the notifier uses the same names)
-///   MQTT_CLIENT_ID     broker session identity (default
-///                      "sev-detector"). Client IDs are session keys:
-///                      the broker takes over — disconnects — an existing
-///                      session when a new client connects with the same ID,
-///                      firing that session's LWT. A future shadow/canary
-///                      detector must therefore run with its own
-///                      MQTT_CLIENT_ID, or it would evict the production
-///                      publisher and retain "offline" on the health topic —
-///                      AND its own MQTT_TOPIC_PREFIX (e.g.
-///                      sev/camera-shadow): a unique ID alone still
-///                      publishes detections/state/LWT onto the production
-///                      topics the notifier consumes after cutover.
+/// Read from DETECTIONS_MQTT, MQTT_BROKER_HOST, MQTT_BROKER_PORT,
+/// MQTT_TOPIC_PREFIX and MQTT_CLIENT_ID. A second detector on the same broker
+/// needs both its own client ID (a duplicate ID evicts the existing session and
+/// fires its LWT) and its own topic prefix.
 struct MQTTDetectionsConfig: Sendable {
     let host: String
     let port: Int
@@ -78,8 +42,7 @@ struct MQTTDetectionsConfig: Sendable {
     var zonesAckTopic: String { "\(topicPrefix)/state/zones_ack" }
     var healthTopic: String { "\(topicPrefix)/health/detector" }
 
-    /// Returns nil unless DETECTIONS_MQTT=1 — the publisher must not exist,
-    /// let alone dial, when the flag is off.
+    /// Returns nil unless DETECTIONS_MQTT=1.
     static func fromEnvironment(
         _ env: [String: String] = ProcessInfo.processInfo.environment
     ) -> MQTTDetectionsConfig? {
@@ -95,20 +58,12 @@ struct MQTTDetectionsConfig: Sendable {
 
 // MARK: - MQTTDetectionsPublisher
 
-/// Actor that owns the detector's MQTT session: bounded frame buffering,
-/// connect with LWT, retained state-on-change, reconnect with capped backoff.
-///
-/// Lifecycle:
-///   - Construct when `MQTTDetectionsConfig.fromEnvironment()` is non-nil.
-///   - Pass to DetectionBroadcaster (which tees each encoded frame via
-///     `enqueue`) and start ONE `run()` task.
-///   - `finish()` (called from DetectionBroadcaster.stop) ends the stream;
-///     run() then publishes retained "offline" and disconnects.
+/// Owns the MQTT session. DetectionBroadcaster calls `enqueue` per frame and
+/// `finish` on stop; exactly one task runs `run()`, which reconnects with
+/// backoff from 1 s to 30 s.
 actor MQTTDetectionsPublisher {
 
-    /// One frame's worth of work: the exact SSE payload string plus the
-    /// snapshot the encoder already read, from which the retained state
-    /// topics are derived.
+    /// The SSE payload plus the snapshots the retained topics derive from.
     struct Payload: Sendable {
         let frameJSON: String
         let sceneValidity: SceneValiditySnapshot?
@@ -120,10 +75,8 @@ actor MQTTDetectionsPublisher {
     private let frames: AsyncStream<Payload>
     private nonisolated let framesContinuation: AsyncStream<Payload>.Continuation
 
-    // Retained-state change tracking. The struct compare is a cheap pre-filter;
-    // the serialized string compare is the publish authority (sortedKeys makes
-    // it deterministic). All are cleared on every (re)connect so a broker that
-    // lost its retained store converges on the next frame.
+    // Change tracking for retained topics: the struct compare is a pre-filter,
+    // the serialized (sortedKeys) string decides. Cleared on every connect.
     private var lastSceneValiditySnapshot: SceneValiditySnapshot?
     private var lastSceneValidityPayload: String?
     private var lastZonesAckPayload: String?
@@ -133,9 +86,8 @@ actor MQTTDetectionsPublisher {
     init(config: MQTTDetectionsConfig) {
         self.logger = Logger(label: "MQTTDetectionsPublisher")
         self.config = config
-        // Mirror the SSE per-client policy: keep the newest 4 frames, drop the
-        // oldest beyond that. A wedged broker session can therefore never grow
-        // memory or delay the detection loop.
+        // Same policy as each SSE client: a stalled broker drops old frames
+        // and never blocks the detection loop.
         let (stream, continuation) = AsyncStream<Payload>.makeStream(
             bufferingPolicy: .bufferingNewest(4)
         )
@@ -143,12 +95,10 @@ actor MQTTDetectionsPublisher {
         self.framesContinuation = continuation
     }
 
-    // MARK: Detection-loop API (nonisolated, non-blocking)
+    // MARK: Detection-loop API
 
-    /// Tee one encoded frame. Called by DetectionBroadcaster.distribute with
-    /// the same string it yields to SSE clients. Synchronous and lock-free
-    /// from the caller's perspective; drops (and counts) the oldest buffered
-    /// frame when the publisher is behind.
+    /// Synchronous; never waits on the broker. When the publisher is behind,
+    /// the oldest buffered frame is dropped and counted.
     nonisolated func enqueue(
         frameJSON: String,
         sceneValidity: SceneValiditySnapshot?,
@@ -166,18 +116,16 @@ actor MQTTDetectionsPublisher {
         }
     }
 
-    /// Finish the frame stream (pipeline stop). run() drains, publishes
-    /// retained "offline", and disconnects.
+    /// Ends the frame stream; run() then publishes "offline" and disconnects.
     nonisolated func finish() {
         framesContinuation.finish()
     }
 
     // MARK: Publisher loop
 
-    /// Runs for the life of the process: connect (LWT retained "offline",
-    /// then retained "online"), publish frames as they arrive, reconnect with
-    /// capped backoff on any failure. Frames arriving while disconnected are
-    /// shed by the bounded buffer — QoS 0 newest-wins end to end.
+    /// Connects with a retained "offline" will, publishes "online", then
+    /// publishes frames until the stream finishes. Any failure reconnects;
+    /// frames that arrive while disconnected are shed by the bounded buffer.
     func run() async {
         let client = MQTTClient(
             host: config.host,
@@ -233,8 +181,8 @@ actor MQTTDetectionsPublisher {
                 connectedOnce = true
             }
             backoff = .seconds(1)
-            // Republish retained state on every (re)connect: cheap, and heals
-            // a broker restart that lost its persisted retained store.
+            // Republish retained state on every connect, in case the broker
+            // lost its retained store.
             lastSceneValiditySnapshot = nil
             lastSceneValidityPayload = nil
             lastZonesAckPayload = nil
@@ -247,9 +195,8 @@ actor MQTTDetectionsPublisher {
 
             while true {
                 guard let payload = await iterator.next() else {
-                    // Stream finished (pipeline stop / task cancelled): the
-                    // session is going away on purpose, so mark the detector
-                    // offline explicitly — a clean DISCONNECT discards the LWT.
+                    // A clean DISCONNECT discards the will, so publish
+                    // "offline" explicitly.
                     try? await client.publish(
                         to: config.healthTopic,
                         payload: ByteBuffer(string: "offline"),
@@ -272,8 +219,7 @@ actor MQTTDetectionsPublisher {
                     )
                     mqttPublishedCounter.inc()
                 } catch {
-                    // This frame is shed (QoS 0 spirit) and the session is
-                    // rebuilt. Backoff applies before the reconnect attempt.
+                    // Drop this frame and rebuild the session after backoff.
                     mqttConnectedGauge.set(0)
                     mqttDroppedCounter.inc()
                     if Task.isCancelled { break connectLoop }
@@ -296,12 +242,8 @@ actor MQTTDetectionsPublisher {
 
     // MARK: Retained state
 
-    /// Publish the retained scene_validity / zones_ack topics when — and only
-    /// when — their serialized value differs from the last published one. The
-    /// snapshot is the same value encodeFrame embeds in the frame payload;
-    /// zones_ack is its zone_spec block (the detector's exact ZoneSpec
-    /// acknowledgement). Errors propagate so a broken session tears down and
-    /// the reconnect path republishes both.
+    /// Publishes scene_validity and zones_ack (its zone_spec block) only when
+    /// the serialized value changed. Errors propagate so the session is rebuilt.
     private func publishRetainedStateIfChanged(
         _ snapshot: SceneValiditySnapshot?,
         client: MQTTClient

@@ -96,11 +96,9 @@ func initializeHistoryDB(db *sql.DB, schemaVer int) error {
 }
 
 // migrateHistoryDBV3ToV4 materializes occurrence-time provenance on each
-// folded event. The append-only journal remains the audit record, but serving
-// paths no longer rescan it to distinguish native records from legacy imports.
-// The partial index makes the one-time correlated backfill an indexed lookup;
-// the migration transaction and version-last stamp preserve retry/rollback
-// safety if the device loses power before commit.
+// folded event so serving paths need not rescan the journal. The migration
+// runs in one transaction and stamps the version last, so a power loss before
+// commit leaves a retryable v3 database.
 func migrateHistoryDBV3ToV4(tx *sql.Tx) error {
 	if _, err := tx.Exec(`
 		ALTER TABLE events ADD COLUMN occurrence_exact INTEGER NOT NULL DEFAULT 0
@@ -286,12 +284,9 @@ func migrateHistoryDBV1ToV2(tx *sql.Tx) error {
 		return fmt.Errorf("backfill history source revisions: %w", err)
 	}
 
-	// Repair the old fold's last-write timestamp semantics while migrating:
-	// source_revision records write order; updated_at is the chronological
-	// maximum event/amendment timestamp and can no longer regress on a
-	// backdated retry. This comparison must be parsed rather than lexical:
-	// RFC3339Nano permits variable fractional width, so ...00Z sorts after the
-	// chronologically later ...00.5Z as plain SQLite TEXT.
+	// Recompute updated_at as the chronological maximum timestamp
+	// (source_revision carries write order). The comparison is parsed, not
+	// lexical: as TEXT, RFC3339Nano "...00Z" sorts after "...00.5Z".
 	if err := backfillMonotonicHistoryUpdatedAt(tx); err != nil {
 		return err
 	}

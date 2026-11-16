@@ -1,23 +1,9 @@
-// VLMClient.swift
-// Async client for a local llama.cpp server running a vision-language model.
+// Client for an OpenAI-compatible /v1/chat/completions server (llama.cpp with
+// a vision-language model) that describes JPEG crops.
 //
-// Status: dormant. The detector constructs this client, but the only call site
-// (TrackFinalizer) uses describeDisabled(trackId:), which returns nil, because
-// crop extraction from NVMM surfaces is not implemented. The sidecar described
-// below is not part of the shipped compose stack.
-//
-// Architecture:
-//   The llama.cpp server runs as a Docker sidecar on port 8090, serving an
-//   OpenAI-compatible /v1/chat/completions endpoint with multimodal support.
-//   This client sends JPEG-encoded image crops with a text prompt and receives
-//   natural-language descriptions.
-//
-// Model: Qwen3-VL-2B Q4_K_M (~1.5 GB GPU) — fits alongside YOLO26 (~200 MB)
-//        on Jetson Orin Nano 8GB with headroom to spare.
-//
-// GPU arbitration: The llama.cpp server manages its own CUDA context. A
-//   semaphore in this actor limits concurrent VLM requests to 1, preventing
-//   memory pressure spikes when multiple tracks finalize simultaneously.
+// Dormant: the only caller, TrackFinalizer, uses describeDisabled(trackId:)
+// because crop extraction from NVMM surfaces is not implemented, and no such
+// server is part of the compose stack.
 
 import AsyncHTTPClient
 import NIOCore
@@ -31,32 +17,18 @@ import Logging
 
 // MARK: - VLMClient
 
-/// Actor that sends image crops to a local VLM service for description.
-///
-/// All requests are serialised through the actor to avoid flooding the GPU
-/// with concurrent VLM inference jobs.
+/// The actor protects its own state only. It is reentrant across the HTTP
+/// await, so concurrent `describe` calls reach the server concurrently.
 actor VLMClient {
 
-    // MARK: Configuration
-
-    /// Base URL of the llama.cpp server (e.g. "http://127.0.0.1:8090").
     let baseURL: String
-
-    /// HTTP client for making requests to the VLM server.
     private let httpClient: HTTPClient
-
     private let logger: Logger
-
-    /// Whether the VLM server has been confirmed reachable.
     private var isAvailable: Bool = false
 
-    /// Recent descriptions, kept for the HTTP API.
+    /// The newest `maxDescriptions` results, served by the HTTP API.
     private var recentDescriptions: [VLMDescription] = []
-
-    /// Maximum number of recent descriptions to retain.
     private let maxDescriptions = 50
-
-    // MARK: Init
 
     init(baseURL: String = "http://127.0.0.1:8090") {
         self.baseURL = baseURL
@@ -68,16 +40,7 @@ actor VLMClient {
         try? httpClient.syncShutdown()
     }
 
-    // MARK: Public API
-
-    /// Describe an image crop using the VLM.
-    ///
-    /// - Parameters:
-    ///   - jpegData: JPEG-encoded image bytes.
-    ///   - prompt: Text prompt describing what to look for.
-    ///   - trackId: The tracker ID for this object (for logging/storage).
-    ///   - label: The YOLO class label (e.g. "person", "car").
-    /// - Returns: The VLM's text description, or nil if the server is unavailable.
+    /// The model's description, or nil on any request or decode failure.
     func describe(
         jpegData: [UInt8],
         prompt: String,
@@ -121,7 +84,6 @@ actor VLMClient {
 
             isAvailable = true
 
-            // Store the description for the HTTP API.
             let description = VLMDescription(
                 trackId: trackId,
                 label: label,
@@ -148,15 +110,12 @@ actor VLMClient {
         }
     }
 
-    /// No-op used while the VLM hook is dormant (crop extraction is not
-    /// implemented). Logs at debug level and always returns nil; it sends no
-    /// request.
+    /// Stand-in while crops are unavailable: sends nothing, returns nil.
     func describeDisabled(trackId: Int) async -> String? {
         logger.debug("VLM temporarily disabled — skipping crop for track \(trackId)")
         return nil
     }
 
-    /// Check whether the VLM server is reachable.
     func checkHealth() async -> Bool {
         do {
             var request = HTTPClientRequest(url: "\(baseURL)/health")
@@ -169,10 +128,8 @@ actor VLMClient {
         return isAvailable
     }
 
-    /// Returns the current availability status.
     var available: Bool { isAvailable }
 
-    /// Returns recent VLM descriptions for the HTTP API.
     func getRecentDescriptions() -> [VLMDescription] {
         recentDescriptions
     }
@@ -180,7 +137,6 @@ actor VLMClient {
 
 // MARK: - VLM Description storage
 
-/// A VLM-generated description of a tracked object.
 struct VLMDescription: Codable, Sendable {
     let trackId: Int
     let label: String

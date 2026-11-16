@@ -1,71 +1,20 @@
 // GStreamerFrameReader.swift
-// Unified single-pipeline RTSP reader.
+// One RTSP source and decoder, teed into three branches:
 //
-// Pipeline (one RTSP source/decode path → tee → three branches):
+//   source (rtspsrc → depay → h264parse → nvv4l2decoder, or nvurisrcbin) → tee
+//     1. queue leaky=no         → nvstreammux → nvinfer → nvtracker → fakesink
+//     2. queue leaky=downstream → nvvideoconvert → 320×180 NV12 → appsink motion_sink
+//     3. queue leaky=downstream → nvvideoconvert → 1080p NV12 → appsink shm_sink
+//                                 (only with SHM_RING_ENABLED=1)
 //
-//   # Production default (RTSP_SOURCE_BIN=legacy):
-//   rtspsrc → rtph264depay → h264parse
-//     → nvv4l2decoder name=dec num-extra-surfaces=4
-//     → tee name=t
+// C callbacks run on GStreamer streaming threads and only yield into
+// long-lived AsyncStreams (DetectionStream, MotionStream). The pipeline actor
+// keeps those objects retained through Unmanaged for one pipeline cycle.
 //
-//   # Dark reconnect experiment (RTSP_SOURCE_BIN=nvurisrcbin):
-//   nvurisrcbin (internal rtspsrc + depay + NVDEC, reconnect interval 5 s)
-//     → tee name=t
-//
-//   # Branch 1 — DeepStream inference (non-leaky; detection is primary)
-//   t. ! queue max-size-buffers=4 leaky=no
-//      ! m.sink_0 nvstreammux name=m batch-size=1 width=1920 height=1080
-//                live-source=1 batched-push-timeout=40000 nvbuf-memory-type=0
-//                buffer-pool-size=8
-//      ! nvinfer config-file-path=/app/nvinfer_config.txt
-//      ! nvtracker name=sev_tracker ...
-//      ! fakesink sync=false async=false
-//
-//   # Branch 2 — Motion EWMA appsink (320×180 NV12, always present)
-//   t. ! queue max-size-buffers=2 leaky=downstream
-//      ! nvvideoconvert nvbuf-memory-type=0 output-buffers=4
-//      ! capsfilter caps=video/x-raw,format=NV12,width=320,height=180
-//      ! appsink name=motion_sink emit-signals=false sync=false drop=true max-buffers=2
-//
-//   # Branch 3 — SHM 1080p NV12 appsink  [SHM_RING_ENABLED=1]
-//   t. ! queue max-size-buffers=2 leaky=downstream
-//      ! nvvideoconvert nvbuf-memory-type=0 output-buffers=4
-//      ! capsfilter caps=video/x-raw,format=NV12,width=1920,height=1080
-//      ! appsink name=shm_sink emit-signals=true sync=false drop=true max-buffers=2
-//
-// T-merge rationale (CUDA error 700 root-cause analysis):
-//   Two rtspsrc instances racing to rebuild their nvbufsurface pools simultaneously
-//   was the proximate cause of the CUDA-700 UMA exhaustion cascade. One rtspsrc
-//   means one rebuild, one pool, one bus-watch loop. ReconnectGate.shared.acquire()
-//   is still called (no-op when there is only one pipeline) so the gate remains
-//   compiled in as cheap insurance if a second pipeline is ever reintroduced.
-//
-// Concurrency contract:
-//   GStreamer streaming thread → @convention(c) probe → DetectionStream.ingest()
-//   GStreamer streaming thread → @convention(c) appsink entry → MotionStream.ingest()
-//   Both AsyncStream.Continuation.yield() calls are Sendable-safe from any thread.
-//   The actor-isolated reader uses Unmanaged retain/release to keep the two stream
-//   objects alive for exactly one pipeline cycle.
-//
-// Teardown order per cycle:
-//   1. Remove detection pad probe (sev_gst_pad_remove_probe via shim)
-//   2. Transition pipeline to GST_STATE_NULL (drains streaming threads)
-//   3. Release retained DetectionStream box
-//   4. Release retained MotionStream box
-//   5. gst_object_unref pipeline + tracker element + appsink elements
-//
-// RTSP settle window (CUDA-700 prevention):
-//   Most rtspsrc bus errors are transient (go2rtc briefly returns 404 on a path
-//   rotation). Rebuilding the pipeline for every transient is what triggers the cascade.
-//   When a bus error fires (not EOS) the reader enters "settling" state and waits
-//   RTSP_SETTLE_WINDOW_SECONDS (default 10 s). If the inference watchdog reports
-//   frames resumed (lastSampleAge() < RTSP_SETTLE_RESUME_SECONDS = 5 s), the rebuild
-//   is cancelled. Otherwise teardown + rebuild proceed as before.
-//
-//   EOS is NOT debounced — EOS means the source legitimately ended; rebuild immediately.
-//   The settle window MUST be < FRAME_WATCHDOG_TIMEOUT_SECONDS (30 s). 10 s leaves 20 s.
-//   nvurisrcbin converts watched child RTSP errors into warnings and reconnects its
-//   internal source/decode chain, so routine reconnects do not enter this outer loop.
+// A bus error starts a settle window (RTSP_SETTLE_WINDOW_SECONDS, default 10 s)
+// instead of an immediate rebuild: most rtspsrc errors are transient relay
+// hiccups, and rebuilding the decoder pools for each one is expensive. The
+// window must stay below the frame watchdog timeout. EOS rebuilds immediately.
 
 import CGStreamer
 import DetectorCore
@@ -86,21 +35,17 @@ import Synchronization
 
 // MARK: - DetectionStream
 
-/// Bridges the C pad-probe callback to an AsyncStream<DetectionFrame>.
-///
-/// The instance is heap-allocated and retained for the lifetime of the
-/// GStreamer pipeline via `Unmanaged.passRetained`. Calling `finish()` ends
-/// the stream; `ingest` feeds detections from the streaming thread.
-///
-/// Swift 6 note: `continuation` is Sendable; `ingest` can be called safely
-/// from the GStreamer streaming thread without actor hops. The class is
-/// marked @unchecked Sendable to cross the isolation boundary.
 private struct TrackerShadowObserverRuntimeState: Sendable {
     var observer = TrackerShadowEvidenceObserver()
     var lastTransitionLogNs: UInt64 = 0
     var suppressedTransitionLogs: UInt64 = 0
 }
 
+/// Bridges the C pad-probe callback to an AsyncStream<DetectionFrame>.
+///
+/// `@unchecked Sendable` because a GStreamer streaming thread calls `ingest`.
+/// Mutable state is the continuation, a `Mutex`, and `watchdog`, which is
+/// assigned once before the first pipeline starts.
 final class DetectionStream: @unchecked Sendable {
 
     private let continuation: AsyncStream<DetectionFrame>.Continuation
@@ -112,10 +57,7 @@ final class DetectionStream: @unchecked Sendable {
     private let trackerShadowState = Mutex(TrackerShadowObserverRuntimeState())
     private let logger = Logger(label: "TrackerShadowObserver")
 
-    /// Frame-loop watchdog for the inference branch.
-    /// Set once by UnifiedPipelineReader.runWithReconnect() after the stream is
-    /// created; nil until then. Access from C streaming thread is safe —
-    /// FrameLoopWatchdog.recordSample() uses an internal Mutex.
+    /// Inference-branch watchdog, set once by `runWithReconnect()`.
     var watchdog: FrameLoopWatchdog?
 
     init(
@@ -144,7 +86,6 @@ final class DetectionStream: @unchecked Sendable {
     }
 
     /// Called from the C probe callback on the GStreamer streaming thread.
-    /// Safe to call from any thread — AsyncStream.Continuation is Sendable.
     func ingest(
         _ detections: [Detection],
         trackerEvidence: [TrackerEvidence] = [],
@@ -180,8 +121,7 @@ final class DetectionStream: @unchecked Sendable {
         return result.evidence
     }
 
-    /// One DetectionStream survives outer pipeline rebuilds, so its derived
-    /// counters must be reset explicitly at every new pipeline cycle.
+    /// The stream outlives pipeline rebuilds; reset observer state per cycle.
     func resetTrackerShadowObserver() {
         guard trackerEvidenceObserve else { return }
         trackerShadowState.withLock { state in
@@ -212,7 +152,7 @@ final class DetectionStream: @unchecked Sendable {
         ])
     }
 
-    /// Finish the stream (called on final teardown — NOT on reconnect).
+    /// Called on final shutdown only, never on reconnect.
     func finish() {
         continuation.finish()
     }
@@ -241,36 +181,28 @@ private func trackerTransitionDescription(_ transition: TrackerShadowTransition)
 
 // MARK: - MotionStream
 
-/// Bridges the C appsink callback to an AsyncStream<MotionEvent>.
-///
-/// Lifecycle mirrors DetectionStream:
-///   - Created once; NOT finished on reconnect.
-///   - `Unmanaged.passRetained` in startPipeline(), released in teardown.
-///   - `finish()` is called only on final shutdown.
-///
-/// @unchecked Sendable: continuation is Sendable; ingest() is safe from any thread.
+/// Bridges the C appsink callbacks to the motion and luma AsyncStreams.
+/// Same lifetime and Sendable reasoning as `DetectionStream`, except for
+/// `eventCount` below.
 final class MotionStream: @unchecked Sendable {
 
     private let continuation: AsyncStream<MotionEvent>.Continuation
     private let sceneLumaContinuation: AsyncStream<SceneLumaFrame>.Continuation
     private let imageQualityLumaContinuation: AsyncStream<SceneLumaFrame>.Continuation
-    /// Long-lived stream. Iterate this; it survives reconnect cycles.
     let stream: AsyncStream<MotionEvent>
-    /// Sparse luma samples for camera-displacement registration. Buffering one
-    /// prevents a slow matcher from ever backpressuring the GStreamer thread.
+    /// Sparse luma samples for scene registration. Buffers one frame, so a slow
+    /// matcher drops samples instead of holding up the streaming thread.
     let sceneLumaStream: AsyncStream<SceneLumaFrame>
     /// Independent sparse samples for the observer-only image-quality monitor.
     let imageQualityLumaStream: AsyncStream<SceneLumaFrame>
-    /// Diagnostic counter; intentionally non-atomic — a missed log here is
-    /// fine since we only need "events are firing" signal, not exact counts.
+    /// Log-throttling counter. It is a plain, unsynchronized var mutated by
+    /// `ingest` on the GStreamer streaming thread; `nonisolated(unsafe)` turns
+    /// off the compiler check, it does not make the access race-free.
     private nonisolated(unsafe) var eventCount: UInt64 = 0
     private let logger = Logger(label: "MotionStream")
 
-    /// Frame-loop watchdog for the motion-diff branch. It is ticked by
-    /// `recordFrame()` for every valid appsink frame, not by semantic events.
-    /// Set once by UnifiedPipelineReader.runWithReconnect() after the stream is created;
-    /// nil until then. Access from C streaming thread is safe —
-    /// FrameLoopWatchdog.recordSample() uses an internal Mutex.
+    /// Motion-branch watchdog, set once by `runWithReconnect()`. Ticked per
+    /// appsink frame, not per motion event.
     var watchdog: FrameLoopWatchdog?
 
     init() {
@@ -285,20 +217,17 @@ final class MotionStream: @unchecked Sendable {
         self.imageQualityLumaContinuation = qualityCap
     }
 
-    /// Called from the C appsink callback for every valid decoded motion frame.
-    /// Keeping this separate from `ingest` prevents quiet scenes from looking
-    /// like a stalled branch when no blob passes MOTION_MIN_BLOB_AREA.
+    /// Called for every decoded motion frame, so a quiet scene with no blobs
+    /// does not look like a stalled branch.
     func recordFrame() {
         watchdog?.recordSample()
     }
 
-    /// Called only when the C motion gate emits a semantic motion event.
-    /// AsyncStream.Continuation.yield is thread-safe; no lock needed.
+    /// Called when the C motion gate emits a motion event.
     func ingest(_ event: MotionEvent) {
         let n = eventCount &+ 1
         eventCount = n
-        // Log the first 5 events after a fresh start (proof of life), then
-        // every 60th (~once every ~2s at 30 fps) so steady-state isn't silent.
+        // Log the first 5 events, then every 60th.
         if n <= 5 || n % 60 == 0 {
             logger.info("MotionEvent", metadata: [
                 "n": "\(n)",
@@ -310,8 +239,8 @@ final class MotionStream: @unchecked Sendable {
         continuation.yield(event)
     }
 
-    /// Called synchronously while the C shim's NV12 buffer is mapped. Copying
-    /// 57.6 KiB once per registration interval makes the yielded frame owned.
+    /// Called while the C shim still has the buffer mapped; copies the luma
+    /// plane so the yielded frame owns its pixels.
     func ingestSceneLuma(
         _ luma: UnsafePointer<UInt8>,
         width: Int,
@@ -350,7 +279,7 @@ final class MotionStream: @unchecked Sendable {
         }
     }
 
-    /// Finish the stream. Called on final shutdown only — NOT on reconnect.
+    /// Called on final shutdown only, never on reconnect.
     func finish() {
         continuation.finish()
         sceneLumaContinuation.finish()
@@ -383,11 +312,8 @@ private func streamEpochBinding(
     return StreamEpochBinding(status: status, reason: reason, value: value)
 }
 
-/// GStreamer streaming-thread callback. Must be a free function with C linkage.
-///
-/// userData is a retained `DetectionStream` pointer (Unmanaged.passRetained
-/// in `UnifiedPipelineReader.startPipeline()`). We use `takeUnretainedValue()` because
-/// the object is retained until `teardownPipeline()` calls `release()` on the stored box.
+/// Streaming-thread callback. `userData` is the `DetectionStream` retained by
+/// `startPipeline()`; that retain is released in `teardownPipeline()`.
 @_cdecl("sev_detection_probe_entry")
 func sevDetectionProbeEntry(
     count: Int32,
@@ -415,10 +341,8 @@ func sevDetectionProbeEntry(
             let evidenceTrackId = d.trackerId == UInt64.max ? nil : d.trackerId
             let legacyTrackId = d.trackerId == UInt64.max ? nil : Int(d.trackerId)
             let detected = d.detectedThisFrame != 0
-            // Observer mode is additive: preserve the legacy detections array
-            // exactly, including tracker-only ACTIVE objects already emitted
-            // by nvtracker. A missing detector association is evidence, not a
-            // shadow/INACTIVE classification.
+            // Observer mode is additive: the detections array is unchanged,
+            // including tracker-only objects.
             copy.append(Detection(
                 x: d.left,
                 y: d.top,
@@ -530,8 +454,7 @@ func sevDetectionProbeEntry(
             streamEpoch: epochBinding
         )
     } else {
-        // A C status/reason combination outside the documented invariant is
-        // itself invalid evidence; do not expose an unavailable "none" result.
+        // An unavailable result never reports reason "none".
         rawRTPIdentity = RawRTPFrameIdentity(
             timestamp90k: cTiming.rawRTPIdentity.timestamp90k == 0
                 ? nil : cTiming.rawRTPIdentity.timestamp90k,
@@ -570,8 +493,7 @@ func sevDetectionProbeEntry(
 
 // MARK: - @convention(c) motion appsink entry point
 
-/// Per-frame liveness callback from the C appsink shim. This fires before
-/// motion-area and rate gates, so a quiet scene still proves branch health.
+/// Per-frame liveness callback; runs before the motion-area and rate gates.
 @_cdecl("sev_motion_frame_entry")
 func sevMotionFrameEntry(userData: UnsafeMutableRawPointer?) {
     guard let userData else { return }
@@ -579,24 +501,8 @@ func sevMotionFrameEntry(userData: UnsafeMutableRawPointer?) {
     ms.recordFrame()
 }
 
-/// GStreamer streaming-thread callback. Must be a free function with C linkage.
-///
-/// userData is a retained MotionStream pointer (Unmanaged.passRetained in
-/// startPipeline()). We use takeUnretainedValue() because the retain is held
-/// until teardown calls release() on the stored box.
-///
-/// Teardown safety: teardownPipeline() transitions the pipeline to GST_STATE_NULL
-/// before releasing retainedMotionBox. gst_element_set_state(NULL) drains the
-/// streaming thread; the callback cannot run concurrently after that call returns.
-///
-/// The C shim (sev_motion_diff.c) is responsible for:
-///   1. Calling gst_app_sink_pull_sample.
-///   2. Mapping the buffer (system memory only).
-///   3. Running EWMA background subtraction on the luma plane.
-///   4. Running blob detection; filling SEVMotionEvent with the largest blob.
-///   5. Unmapping + unreffing the sample.
-///
-/// This Swift entry point is called by the shim after step 5.
+/// Called by sev_motion_diff.c with the largest blob of a frame, after the
+/// sample is unmapped. `userData` is the retained `MotionStream`.
 @_cdecl("sev_motion_appsink_entry")
 func sevMotionAppsinkEntry(
     event: UnsafePointer<SEVMotionEvent>?,
@@ -682,13 +588,8 @@ enum ReconnectTrigger: Sendable {
 
 // MARK: - RTSPSettleState
 
-/// State machine for the RTSP error settle window.
-///
-/// Transitions:
-///   idle → settling  : rtspsrc bus error received; settle Task launched.
-///   settling → idle  : frames resumed during window; rebuild cancelled.
-///   settling → rebuilding : settle window expired; rebuild proceeds.
-///   rebuilding → idle : rebuild attempt completes (success or failure).
+/// idle → settling on a bus error; settling → idle if frames resume within the
+/// window, else → rebuilding; rebuilding → idle when the attempt finishes.
 enum RTSPSettleState {
     case idle
     case settling(Task<Void, Never>)
@@ -711,17 +612,9 @@ func rtspSettleResumeSeconds() -> UInt64 {
 
 // MARK: - UnifiedPipelineReader
 
-/// Actor that owns the single-source DeepStream pipeline and exposes:
-///   - detectionStream: AsyncStream<DetectionFrame>  (inference branch)
-///   - motionStream: AsyncStream<MotionEvent>        (motion-diff branch)
-///   - shmWriter: ShmRingWriter?                     (SHM ring writer, when enabled)
-///
-/// One pipeline, one bus-watch loop, and one source/decode path. All three
-/// branches (inference, motion, optional SHM) share that path. Legacy outer
-/// reconnects tear down all three; the dark nvurisrcbin experiment is intended
-/// to reset only its internal source path while keeping downstream inference.
-///
-/// Replaces GStreamerFrameReader (inference only) + MotionDiffReader (motion+SHM).
+/// Owns the pipeline: raw `GstElement` pointers, the retained callback boxes,
+/// and the bus-watch/reconnect loop. An outer reconnect tears down all three
+/// branches; nvurisrcbin reconnects its source internally.
 actor UnifiedPipelineReader {
 
     // MARK: Configuration
@@ -737,11 +630,10 @@ actor UnifiedPipelineReader {
     private var motionSinkElement: UnsafeMutablePointer<GstElement>?
     private var shmSinkElement: UnsafeMutablePointer<GstElement>?
 
-    // Long-lived streams: created once, NOT finished on reconnect.
+    // Created once; finished only by stopReconnecting().
     private var detectionStream: DetectionStream?
     private var motionStream: MotionStream?
 
-    // Unmanaged retain/release boxes for the C callbacks.
     private var retainedDetectionBox: UnsafeMutableRawPointer?
     private var retainedMotionBox: UnsafeMutableRawPointer?
 
@@ -752,8 +644,7 @@ actor UnifiedPipelineReader {
     private let logger: Logger
     private let rtspSourceConfiguration: RTSPSourceConfiguration
 
-    /// SHM ring writer. Non-nil when SHM_RING_ENABLED=1.
-    /// Created once in runWithReconnect(); survives reconnect cycles.
+    /// Non-nil when SHM_RING_ENABLED=1; survives reconnect cycles.
     var shmWriter: ShmRingWriter?
 
     private let reconnectDebounce = ReconnectDebounce(label: "unified-pipeline")
@@ -779,13 +670,8 @@ actor UnifiedPipelineReader {
 
     // MARK: Reconnect loop
 
-    /// Run the unified pipeline with automatic EOS/error reconnect.
-    ///
-    /// Returns (detectionStream, motionStream). The caller iterates both
-    /// independently; they survive reconnect cycles without re-subscribing.
-    ///
-    /// Parameters mirror GStreamerFrameReader.runWithReconnect() exactly so
-    /// Detector.swift's call site needs only mechanical wiring changes.
+    /// Starts the pipeline and its reconnect loop. The returned streams survive
+    /// reconnect cycles.
     func runWithReconnect(
         fpsGauge: GaugeMetric,
         reconnectsCounter: CounterMetric,
@@ -806,7 +692,6 @@ actor UnifiedPipelineReader {
             gstInited = true
         }
 
-        // Create long-lived streams once.
         let ds: DetectionStream
         if let existing = detectionStream {
             ds = existing
@@ -829,7 +714,6 @@ actor UnifiedPipelineReader {
             ms = fresh
         }
 
-        // Attach watchdogs once (survive reconnects).
         if ds.watchdog == nil {
             let wd = FrameLoopWatchdog(label: "inference[\(stream.name)]")
             ds.watchdog = wd
@@ -841,7 +725,6 @@ actor UnifiedPipelineReader {
             Task { await wd.start(timeoutSeconds: FrameLoopWatchdog.motionDiffTimeoutSeconds) }
         }
 
-        // Create the SHM ring writer once when SHM_RING_ENABLED=1.
         if Constants.shmRingEnabled && shmWriter == nil {
             let outputDir = Constants.shmRingOutputDir
             let ramFrames = UInt32(max(1, Constants.shmRingRamFrames))
@@ -864,7 +747,6 @@ actor UnifiedPipelineReader {
             }
         }
 
-        // Log effective pipeline params.
         let shmRingEnabled = Constants.shmRingEnabled
         let poolSize = envInt("MOTION_DIFF_POOL_SIZE", default: 4)
         for warning in rtspSourceConfiguration.warnings {
@@ -881,7 +763,6 @@ actor UnifiedPipelineReader {
             "NVURI_RECONNECT_INTERVAL_SECONDS": "\(rtspSourceConfiguration.reconnectIntervalSeconds)",
         ])
 
-        // Start the first pipeline cycle.
         ds.resetTrackerShadowObserver()
         onCycleStart()
         try startPipeline(ds: ds, ms: ms)
@@ -891,7 +772,7 @@ actor UnifiedPipelineReader {
             "stream": "\(stream.name)",
         ])
 
-        // Bus-watch / reconnect loop. Inherits actor isolation.
+        // Bus-watch loop; inherits actor isolation.
         Task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1029,8 +910,7 @@ actor UnifiedPipelineReader {
             return
         }
 
-        // ReconnectGate is effectively a no-op now (only one pipeline), but kept
-        // compiled in so a future second pipeline immediately gets serialisation.
+        // With one pipeline per process the gate is uncontended.
         await ReconnectGate.shared.acquire()
         self.reconnectDebounce.markReconnect()
         self.logger.info("Rebuild lock acquired", metadata: ["stream": "\(self.stream.name)"])
@@ -1084,9 +964,8 @@ actor UnifiedPipelineReader {
 
     // MARK: Private — single pipeline cycle
 
-    /// Start one pipeline cycle: parse → find elements → install callbacks → PLAYING.
-    ///
-    /// Precondition: gst_init has been called. `ds` and `ms` are the long-lived streams.
+    /// Parse, install callbacks, go to PLAYING. No streaming thread runs before
+    /// PLAYING, so only the PLAYING failure path has to drain to NULL first.
     private func startPipeline(ds: DetectionStream, ms: MotionStream) throws {
         let pipelineString = try buildPipelineString()
         logger.info("Launching unified DeepStream pipeline", metadata: [
@@ -1117,7 +996,6 @@ actor UnifiedPipelineReader {
             }
         }
 
-        // -- Detection branch setup --
         guard let tracker = gst_bin_get_by_name(bin, "sev_tracker") else {
             if let rawRTPProbeHandle {
                 sev_remove_raw_rtp_identity_probes(rawRTPProbeHandle)
@@ -1156,9 +1034,7 @@ actor UnifiedPipelineReader {
             logger.error("Failed to install detection probe on nvtracker src pad")
         }
 
-        // -- Motion appsink setup --
         guard let motionSink = gst_bin_get_by_name(bin, "motion_sink") else {
-            // Clean up detection resources before throwing.
             if let rawRTPProbeHandle {
                 sev_remove_raw_rtp_identity_probes(rawRTPProbeHandle)
                 self.rawRTPProbeHandle = nil
@@ -1179,7 +1055,6 @@ actor UnifiedPipelineReader {
         self.retainedMotionBox = motionBox
         sev_motion_diff_install_callback(motionSink, motionBox)
 
-        // -- SHM ring sink setup (when enabled) --
         if Constants.shmRingEnabled, let writer = shmWriter {
             if let shmSink = gst_bin_get_by_name(bin, "shm_sink") {
                 self.shmSinkElement = shmSink
@@ -1190,10 +1065,8 @@ actor UnifiedPipelineReader {
             }
         }
 
-        // -- Transition to PLAYING --
         let stateChange = gst_element_set_state(parsed, GST_STATE_PLAYING)
         guard stateChange != GST_STATE_CHANGE_FAILURE else {
-            // Stop callbacks and drain streaming threads before releasing refs.
             if let rawRTPProbeHandle {
                 sev_remove_raw_rtp_identity_probes(rawRTPProbeHandle)
                 self.rawRTPProbeHandle = nil
@@ -1219,19 +1092,11 @@ actor UnifiedPipelineReader {
 
     }
 
-    /// Tear down the current pipeline cycle.
-    ///
-    /// Teardown order (critical for thread safety):
-    ///   1. Remove detection pad probe.
-    ///   2. Transition pipeline to GST_STATE_NULL (drains ALL streaming threads).
-    ///   3. Unref element handles.
-    ///   4. Release retained boxes. Safe: streaming threads exited in step 2.
-    ///   5. Unref pipeline.
-    ///
-    /// Does NOT finish either stream — that is reserved for stopReconnecting().
+    /// Order matters: remove probes, set the pipeline to NULL (which joins the
+    /// streaming threads of every branch), unref elements, and only then
+    /// release the retained stream boxes the callbacks dereference. Does not
+    /// finish the streams.
     private func teardownPipeline() {
-        // 1. Remove correlation/detection probes so streaming threads stop
-        //    touching their retained contexts before pipeline teardown.
         if let rawRTPProbeHandle {
             sev_remove_raw_rtp_identity_probes(rawRTPProbeHandle)
             self.rawRTPProbeHandle = nil
@@ -1245,15 +1110,12 @@ actor UnifiedPipelineReader {
             self.probeId = 0
         }
 
-        // 2. Transition to NULL (synchronous — drains all streaming threads for
-        //    all branches in one call, including the motion appsink thread).
         if let p = pipeline {
             gst_element_set_state(p, GST_STATE_NULL)
             gst_object_unref(UnsafeMutableRawPointer(p))
             self.pipeline = nil
         }
 
-        // 3 & 4. Unref elements and release retained boxes.
         if let tracker = nvtrackerElement {
             gst_object_unref(UnsafeMutableRawPointer(tracker))
             self.nvtrackerElement = nil
@@ -1266,22 +1128,18 @@ actor UnifiedPipelineReader {
             gst_object_unref(UnsafeMutableRawPointer(shmSink))
             self.shmSinkElement = nil
         }
-        // Release detection box (balances passRetained in startPipeline).
         if let box = retainedDetectionBox {
             Unmanaged<DetectionStream>.fromOpaque(box).release()
             retainedDetectionBox = nil
         }
 
-        // Release motion box (balances passRetained in startPipeline).
         if let box = retainedMotionBox {
             Unmanaged<MotionStream>.fromOpaque(box).release()
             retainedMotionBox = nil
         }
     }
 
-    /// Non-blocking bus poll. Returns a ReconnectTrigger if an EOS or ERROR
-    /// message is available, nil if the bus is clean.
-    ///
+    /// Non-blocking bus poll for EOS or ERROR.
     private func pollBus() -> ReconnectTrigger? {
         guard let pipeline else { return nil }
         var message: UnsafeMutablePointer<CChar>? = nil
@@ -1306,9 +1164,7 @@ actor UnifiedPipelineReader {
 
     // MARK: Private — pipeline construction
 
-    /// Resolve the tracker config path from the TRACKER_VARIANT env var.
-    ///
-    /// Accepted values: nvdcf (default), nvsort, nvdeepsort.
+    /// TRACKER_VARIANT: nvdcf (default), nvsort, nvdeepsort.
     private func trackerConfigPath() throws -> String {
         let rawVariant: String
         if let ptr = getenv("TRACKER_VARIANT") {
@@ -1355,26 +1211,12 @@ actor UnifiedPipelineReader {
         }
     }
 
-    /// Build the unified GStreamer pipeline description string.
+    /// The inference queue is non-leaky: brief decoder back-pressure is
+    /// preferred to dropping inference frames, and the frame watchdog covers a
+    /// real stall. The motion and SHM queues are leaky.
     ///
-    /// One selected source/decode prefix → tee → three unchanged branches.
-    ///
-    /// Branch 1 (inference): non-leaky queue → nvstreammux → nvinfer → nvtracker → fakesink.
-    ///   Detection metadata exits via pad probe on nvtracker src pad.
-    ///   Non-leaky: dropping inference frames is worse than brief decoder back-pressure.
-    ///   FrameLoopWatchdog (30 s) is the safety net if inference stalls.
-    ///
-    /// Branch 2 (motion): leaky queue → nvvideoconvert → 320×180 NV12 → appsink (motion_sink).
-    ///   Always present; MOTION_DIFF_ENABLED does not gate it.
-    ///
-    /// Branch 3 (shm): leaky queue → nvvideoconvert → 1080p NV12 → appsink (shm_sink).
-    ///   Gated on SHM_RING_ENABLED=1.
-    ///
-    /// Property names verified empirically via gst-inspect-1.0 on DeepStream 7.1
-    ///:
-    ///   nvstreammux:    buffer-pool-size  (not pool-size)
-    ///   nvvideoconvert: output-buffers    (not pool-size; min-buffers does not exist)
-    ///   nvv4l2decoder:  num-extra-surfaces
+    /// Pool properties differ per element: nvstreammux `buffer-pool-size`,
+    /// nvvideoconvert `output-buffers`, nvv4l2decoder `num-extra-surfaces`.
     private func buildPipelineString() throws -> String {
         let url = stream.url
         let trackerConfig = try trackerConfigPath()
@@ -1382,9 +1224,8 @@ actor UnifiedPipelineReader {
         let shmRingEnabled = Constants.shmRingEnabled
         let sourcePrefix = rtspSourceConfiguration.pipelinePrefix(url: url)
 
-        // Branch 3: SHM full-res NV12 appsink.
-        // NV12 is VIC-native on L4T r36.5 — requesting RGB causes NvVicCompose failure.
-        // The C shim converts NV12→RGB in software. See MotionDiffReader.swift comment history.
+        // NV12, not RGB: the VIC fails to compose RGB here, so the C shim
+        // converts to RGB in software.
         let shmBranch: String
         if shmRingEnabled {
             shmBranch = """
@@ -1473,11 +1314,7 @@ actor UnifiedPipelineReader {
 
 // MARK: - GStreamerReader (Sendable wrapper — detection + motion)
 
-/// `Sendable` wrapper that exposes both the detection stream and the motion stream.
-///
-/// This is the primary public surface used by Detector.swift. The motion stream
-/// was previously owned by MotionDiffReaderWrapper; it now lives here because both
-/// streams share the same GStreamer pipeline (T-merge).
+/// `Sendable` handle to the pipeline actor, used by Detector.swift.
 struct GStreamerReader: Sendable {
     private let reader: UnifiedPipelineReader
 
@@ -1495,21 +1332,14 @@ struct GStreamerReader: Sendable {
         )
     }
 
-    /// Ask the motion tap for one extra owned-luma sample. The detector uses
-    /// this only through the bounded scene-validity confirmation scheduler;
-    /// the C shim coalesces concurrent requests and leaves periodic cadence
-    /// unchanged.
+    /// Requests one extra luma sample. The C shim coalesces concurrent requests
+    /// and leaves the periodic cadence unchanged.
     func requestSceneValiditySample() {
         sev_scene_luma_request_sample()
     }
 
-    /// Start the unified pipeline with automatic EOS/error reconnect.
-    ///
-    /// Returns (detectionStream, motionStream). Both streams are long-lived and
-    /// survive reconnect cycles — existing subscribers need not re-subscribe.
-    ///
-    /// - Parameter onTeardown: Called after each pipeline teardown (reconnect path).
-    ///   Pass `triggerEngine.clearTrackState` to flush stale track IDs.
+    /// The returned streams survive reconnect cycles. `onTeardown` runs after
+    /// each reconnect teardown, before the backoff and rebuild.
     func startWithReconnect(
         fpsGauge: GaugeMetric,
         reconnectsCounter: CounterMetric,
@@ -1529,10 +1359,8 @@ struct GStreamerReader: Sendable {
         )
     }
 
-    /// Build the SHM capture callbacks suitable for injecting into TriggerEngine.
-    ///
-    /// Returns (shmCaptureStart, shmCaptureFinalize) when SHM_RING_ENABLED=1 and
-    /// the ShmRingWriter was created successfully; returns (nil, nil) otherwise.
+    /// SHM capture callbacks for TriggerEngine, or (nil, nil) when SHM is off
+    /// or the writer could not be created.
     func makeShmCallbacks() async -> (
         start: (@Sendable (String, UInt64) -> Bool)?,
         finalize: (@Sendable () -> String?)?

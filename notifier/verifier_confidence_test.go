@@ -190,8 +190,8 @@ func TestVerifierAmendmentStoresConfidenceFieldsAndClearsThemOnLegacyRerun(t *te
 // TestSQLiteVerifierConfidenceRoundTripAndOldRecords exercises the PATCH
 // contract and the history API over SQLite. Verifier results live in the
 // folded metadata JSON, so no SQL schema change is needed (and none is made):
-// new keys ride the existing column, and records written before this change
-// read back exactly as they did.
+// new keys ride the existing column and records without them read back
+// unchanged.
 func TestSQLiteVerifierConfidenceRoundTripAndOldRecords(t *testing.T) {
 	s := newSQLiteTestStore(t)
 	base := time.Now().UTC().Add(-10 * time.Minute)
@@ -201,7 +201,7 @@ func TestSQLiteVerifierConfidenceRoundTripAndOldRecords(t *testing.T) {
 	oldRec.EventID = "interaction-old"
 	s.appendJSON(newRec)
 	s.appendJSON(oldRec)
-	// A record verified before this change, written straight into history.
+	// A record verified without the confidence block, written straight into history.
 	s.appendJSON(protocol.EventJSON{EventID: "interaction-old", Kind: protocol.KindPresent,
 		StreamID: personStreamID.String(), At: base.Add(time.Minute).Format(time.RFC3339Nano),
 		Metadata: map[string]string{

@@ -52,18 +52,9 @@ func TestBuildMachines_StampsStreamIdentity(t *testing.T) {
 			if ev.StreamID != bikeStreamID {
 				t.Fatalf("emitted StreamID = %v, want %v (WithStreamID not wired)", ev.StreamID, bikeStreamID)
 			}
-			// The wire stream_id is StreamID.String(). dwellfsm v0.2.1 prefixes
-			// the canonical key with the OrgID/AssetID tenancy fields (empty
-			// here), so the bike key is "//driveway/motorcycle-zone/motorcycle/"
-			// — TWO leading slashes vs the legacy 4-field
-			// "driveway/motorcycle-zone/motorcycle/".
-			//
-			// REGRESSION (see PR): the dashboard parses stream_id positionally
-			// (camera=parts[0], zone=parts[1]); the tenancy prefix shifts every
-			// field by two, blanking the camera and zone labels. This assertion
-			// pins the CURRENT v0.2.1 wire value so the break is explicit and the
-			// reviewer must consciously accept or fix it — it does NOT endorse
-			// this value as dashboard-compatible.
+			// The wire stream_id is StreamID.String(), which prefixes the key
+			// with the empty OrgID/AssetID tenancy fields: two leading slashes.
+			// Positional parsers of stream_id must account for the prefix.
 			const curKey = "//driveway/motorcycle-zone/motorcycle/"
 			if got := ev.StreamID.String(); got != curKey {
 				t.Fatalf("stream key = %q, want %q (dwellfsm v0.2.1 tenancy-prefixed)", got, curKey)

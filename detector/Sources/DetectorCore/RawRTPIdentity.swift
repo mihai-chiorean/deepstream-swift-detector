@@ -74,9 +74,8 @@ public struct StreamEpochBinding: Sendable, Equatable {
     }
 }
 
-/// Bounded diagnostic reasons. None of these are an overlay authorization:
-/// authority additionally requires a relay-owned epoch and end-to-end relay
-/// equality, which intentionally remain out of scope here.
+/// Bounded diagnostic reasons. None of them authorizes an overlay; that would
+/// also need a relay-owned epoch and end-to-end relay equality.
 public enum RawRTPCorrelationReason: Int32, Sendable, CaseIterable, Hashable {
     case none = 0
     case disabled = 1

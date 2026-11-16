@@ -1,22 +1,6 @@
-// EWMAUnitTests.swift
-// Deterministic unit tests for the EWMA background-subtraction + blob-detection
-// algorithm implemented in sev_motion_diff.c.
-//
-// Why a Swift restatement instead of calling the C code directly:
-//   DetectorTests depends only on DetectorCore (no CGStreamer, no GStreamer).
-//   Adding a C dependency to DetectorTests would require touching Package.swift
-//   AND providing a stub-only build of sev_motion_diff.c that excludes all
-//   GStreamer headers — a bigger change than a faithful restatement.
-//   The algorithm is simple enough that the translation is mechanical and the
-//   test reveals any algorithmic divergence immediately.
-//
-//   Any divergence between this restatement and sev_motion_diff.c is a bug.
-//   On diff: compare against the algorithm in sev_motion_diff.c.
-//
-// Test cases:
-//   1. All-background frame (uniform luma) → no event.
-//   2. Single bright blob in a known location → event with tight bbox.
-//   3. Tiny blob below MOTION_MIN_BLOB_AREA → no event.
+// EWMA background subtraction and blob detection, as implemented in
+// sev_motion_diff.c. DetectorTests does not link CGStreamer, so the algorithm
+// is restated in Swift below; keep the two in step by hand.
 
 import Testing
 import DetectorCore
@@ -27,12 +11,12 @@ private let W = 320
 private let H = 180
 private let PIXELS = W * H
 
-// Source-frame scale factors (1920×1080 ÷ 320×180).
+// Tap (320×180) to source (1920×1080) scale.
 private let SCALE_X: Float = 1920.0 / 320.0
 private let SCALE_Y: Float = 1080.0 / 180.0
 
-/// Pure-Swift EWMA blob detector. Mirrors sev_motion_diff.c exactly.
-/// One instance = one EWMA state machine (equivalent to the static C arrays).
+/// Swift restatement of the sev_motion_diff.c detector; one instance holds the
+/// state the C code keeps in static arrays.
 private final class EWMADetector {
 
     var mean: [Float]
@@ -51,8 +35,7 @@ private final class EWMADetector {
         self.fg = [Bool](repeating: false, count: PIXELS)
     }
 
-    /// Feed a luma frame. Returns a MotionEvent if a qualifying blob is found,
-    /// nil otherwise. Mirrors the logic in motion_new_sample().
+    /// Mirrors motion_new_sample(): returns the largest qualifying blob, if any.
     func feed(luma: [UInt8]) -> MotionEvent? {
         precondition(luma.count == PIXELS)
 
@@ -75,7 +58,6 @@ private final class EWMADetector {
         var label = [Int](repeating: 0, count: PIXELS)
         var parent = [Int](repeating: 0, count: PIXELS)
 
-        // find with path compression (iterative)
         func find(_ i: Int) -> Int {
             var root = i
             while parent[root] != root { root = parent[root] }
@@ -90,7 +72,6 @@ private final class EWMADetector {
         }
 
         var nextLabel = 1
-        // Initialise union-find roots to self.
         for i in 0..<PIXELS { parent[i] = i }
 
         // Pass 1: provisional labels.
@@ -151,7 +132,6 @@ private final class EWMADetector {
             }
         }
 
-        // Largest component.
         guard let (_, bestStats) = stats.max(by: { $0.value.area < $1.value.area }) else {
             return nil
         }
@@ -176,7 +156,6 @@ private final class EWMADetector {
 
 // MARK: - Helpers
 
-/// Build a 320×180 luma frame filled with `value`.
 private func uniformLuma(_ value: UInt8) -> [UInt8] {
     [UInt8](repeating: value, count: PIXELS)
 }
@@ -198,49 +177,39 @@ private func patchLuma(
     return frame
 }
 
-// MARK: - EWMAUnitTests
-
 @Suite("EWMAMotionDiff")
 struct EWMAUnitTests {
-
-    // MARK: Case 1 — uniform background, no motion
 
     @Test("All-background frame after warm-up emits no event")
     func allBackgroundNoEvent() {
         let det = EWMADetector(alpha: 0.5, threshold: 20, minArea: 500)
 
-        // Seed with a uniform frame.
         let bg = uniformLuma(128)
         let seedResult = det.feed(luma: bg)
         #expect(seedResult == nil, "Seed frame must never emit an event")
 
-        // Feed more uniform frames; EWMA should stay converged → no motion.
         for _ in 0..<5 {
             let result = det.feed(luma: bg)
             #expect(result == nil, "Uniform luma should never exceed threshold after convergence")
         }
     }
 
-    // MARK: Case 2 — single bright blob in known location
-
     @Test("Single bright blob produces event with tight bbox")
     func singleBlobTightBbox() {
         let det = EWMADetector(alpha: 0.05, threshold: 20, minArea: 500)
 
-        // Warm up with uniform background so EWMA converges.
         let bg = uniformLuma(80)
         for _ in 0..<30 {
             _ = det.feed(luma: bg)
         }
 
-        // Blob at tap coords (10, 5) of size 40×30 = 1 200 tap pixels.
-        // Scaled area = 1200 × 6 × 6 = 43 200 source pixels → well above minArea=500.
+        // 40×30 tap px scales to 43,200 source px, far above minArea.
         let blobX = 10; let blobY = 5
         let blobW = 40; let blobH = 30
         let frame = patchLuma(bgValue: 80, blobValue: 180, blobX: blobX, blobY: blobY, blobW: blobW, blobH: blobH)
 
         var ev: MotionEvent? = nil
-        // Feed several frames so the EWMA lags and foreground pixels stay lit.
+        // With alpha 0.05 the background lags, so the patch stays foreground.
         for _ in 0..<3 {
             ev = det.feed(luma: frame)
         }
@@ -248,13 +217,12 @@ struct EWMAUnitTests {
         #expect(ev != nil, "Expected a MotionEvent for a large bright blob")
 
         if let ev {
-            // Bbox should be within ±1 tap pixel of the rescaled patch.
             let expectedX = Float(blobX) * SCALE_X
             let expectedY = Float(blobY) * SCALE_Y
             let expectedW = Float(blobW) * SCALE_X
             let expectedH = Float(blobH) * SCALE_Y
 
-            // Allow ±SCALE (one tap pixel) rounding slack.
+            // One tap pixel of rounding slack.
             #expect(abs(ev.blobBbox.x - expectedX) <= SCALE_X + 1,
                     "bbox.x \(ev.blobBbox.x) should be near \(expectedX)")
             #expect(abs(ev.blobBbox.y - expectedY) <= SCALE_Y + 1,
@@ -269,11 +237,8 @@ struct EWMAUnitTests {
         }
     }
 
-    // MARK: Case 3 — blob too small → no event
-
     @Test("Blob below MOTION_MIN_BLOB_AREA emits no event")
     func tinyBlobNoEvent() {
-        // minArea = 500 source pixels. A 2×2 tap blob = 4 tap px × 36 = 144 source px → below threshold.
         let det = EWMADetector(alpha: 0.05, threshold: 20, minArea: 500)
 
         let bg = uniformLuma(80)
@@ -281,7 +246,7 @@ struct EWMAUnitTests {
             _ = det.feed(luma: bg)
         }
 
-        // 2×2 blob: 4 tap pixels → 4 × 6 × 6 = 144 source pixels < 500.
+        // 2×2 tap px scales to 144 source px, below minArea.
         let frame = patchLuma(bgValue: 80, blobValue: 220, blobX: 50, blobY: 50, blobW: 2, blobH: 2)
         var ev: MotionEvent? = nil
         for _ in 0..<3 {

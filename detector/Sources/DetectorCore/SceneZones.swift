@@ -1,8 +1,6 @@
-// SceneZones.swift — pure config + math, the v0 footing for vision-pipeline v2.
-//
-// All polygons live in native source-frame 1920x1080 coordinates. ROI crops and
-// the YOLO 1280-wide downscale are implementation details of the inference
-// branches; the FSM layer reasons in source-frame coordinates only.
+// SceneZones.swift
+// The ZoneSpec schema, its validation, and zone geometry. All polygons are in
+// source-frame pixel coordinates.
 
 import Crypto
 import Foundation
@@ -10,8 +8,7 @@ import Synchronization
 
 // MARK: - Zone
 
-/// The set of named scene zones the zone schema defines. Exhaustive — adding
-/// a zone is a deliberate schema bump (`ZoneSpec.version`).
+/// Exhaustive: adding a zone is a schema change.
 public enum Zone: String, Sendable, Codable, CaseIterable {
     case motorcycle = "motorcycle_zone"
     case motorcycleBuffer = "motorcycle_buffer_zone"
@@ -26,16 +23,14 @@ public enum Zone: String, Sendable, Codable, CaseIterable {
 
 // MARK: - PixelPoint
 
-/// A point in source-frame pixel space. Doubles for sub-pixel precision (matters
-/// when computing footpoints from float-valued bbox centers).
+/// A point in source-frame pixels.
 public struct PixelPoint: Sendable, Equatable, Hashable {
     public let x: Double
     public let y: Double
     public init(x: Double, y: Double) { self.x = x; self.y = y }
 
-    /// Footpoint of an axis-aligned bbox: bottom-center, **not** whole-bbox
-    /// overlap — using the footpoint avoids tall-object zone misassignment (a person
-    /// straddling sidewalk + buffer zones lands on sidewalk by their feet).
+    /// Bottom-center of a bbox. A tall object is assigned to the zone it
+    /// stands in, not every zone its box overlaps.
     public static func footpoint(x: Float, y: Float, width: Float, height: Float) -> PixelPoint {
         PixelPoint(x: Double(x) + Double(width) / 2.0, y: Double(y) + Double(height))
     }
@@ -43,18 +38,16 @@ public struct PixelPoint: Sendable, Equatable, Hashable {
 
 // MARK: - ZoneSpec (the on-disk schema)
 
-/// The on-disk JSON schema. One ZoneSpec per camera. Version monotonically increases;
-/// breaking schema changes bump major number.
+/// The on-disk JSON schema, one per camera.
 public struct ZoneSpec: Sendable, Codable, Equatable {
     public static let supportedSchema = "swift-edge-vision.zone-spec/v1"
 
-    /// Stable schema identifier. `revision` changes for every accepted edit;
-    /// this value changes only for a breaking contract change.
+    /// Changes only on a breaking schema change; `revision` changes per edit.
     public let schema: String
     public let revision: Int
     public let version: Int
     public let cameraId: String
-    /// `[width, height]` in pixels — the source-frame coordinate system.
+    /// `[width, height]` of the source frame.
     public let frameSize: [Int]
     public let calibration: Calibration
     public let calibrationLandmarks: [Landmark]
@@ -73,23 +66,19 @@ public struct ZoneSpec: Sendable, Codable, Equatable {
         public let sustainSamples: Int
         public let maxRotationDegrees: Double
         public let maxScaleDelta: Double
-        /// Optional guarded recovery policy. When absent, camera movement keeps
-        /// the historical fail-closed/manual-recalibration behavior.
+        /// When absent, camera movement fails closed until manual recalibration.
         public let automaticRecovery: AutomaticRecovery?
 
         public struct AutomaticRecovery: Sendable, Codable, Equatable {
             public let enabled: Bool
             public let minConfidentLandmarks: Int
             public let sustainSamples: Int
-            /// Maximum displacement of any source-frame corner under the fitted
-            /// similarity transform. This is more meaningful than origin
-            /// translation when rotation or scale is present.
+            /// Largest displacement of any frame corner under the fitted
+            /// similarity, which accounts for rotation and scale.
             public let maxDisplacementPx: Double
             public let maxRotationDegrees: Double
             public let maxScaleDelta: Double
-            /// Maximum source-frame landmark fit residual admitted only by
-            /// bounded recovery. Ordinary small registration keeps its tighter
-            /// historical residual ceiling.
+            /// Applies to recovery only; small registration keeps a tighter limit.
             public let maxResidualPx: Double
 
             enum CodingKeys: String, CodingKey {
@@ -153,7 +142,6 @@ public struct ZoneSpec: Sendable, Codable, Equatable {
         }
 
         public let name: String
-        /// `[x, y]` pixels.
         public let px: [Int]
         public let templateSize: [Int]
         public let templateAnchor: [Double]
@@ -161,9 +149,8 @@ public struct ZoneSpec: Sendable, Codable, Equatable {
         public let templateSha256: String
         public let nccMin: Double
         public let searchRadiusPx: Double
-        /// Alternative appearances of this same physical point (for example,
-        /// daylight and nighttime/IR). A landmark still contributes at most
-        /// one match to registration consensus.
+        /// Alternative appearances (e.g. daylight and IR). A landmark still
+        /// contributes at most one match.
         public let templateVariants: [TemplateVariant]?
 
         public init(
@@ -201,7 +188,7 @@ public struct ZoneSpec: Sendable, Codable, Equatable {
     }
 
     public struct PolygonSpec: Sendable, Codable, Equatable {
-        /// `[[x, y], ...]` in source-frame pixels. Closing edge is implicit (poly[N-1] -> poly[0]).
+        /// `[[x, y], ...]`; the closing edge is implicit.
         public let polygon: [[Double]]
     }
 
@@ -215,9 +202,7 @@ public struct ZoneSpec: Sendable, Codable, Equatable {
 
 // MARK: - SceneZones (the runtime view)
 
-/// Loaded, validated, indexed-by-`Zone` view of a `ZoneSpec`. Construction
-/// performs all validation; instances are immutable and `Sendable` for the
-/// per-frame tick path.
+/// A validated, immutable view of a `ZoneSpec`. All validation happens in init.
 public struct SceneZones: Sendable {
     static let minimumPolygonArea = 1.0
     static let maximumTapSearchRadius = 32.0
@@ -226,14 +211,12 @@ public struct SceneZones: Sendable {
     static let maximumLandmarkMatchWork = 8_000_000
 
     public let spec: ZoneSpec
-    /// SHA256 over the canonicalized JSON of `spec`. Used at restore time to
-    /// detect ZoneSpec drift across container restarts (the persisted
-    /// `zones_calibration_hash` field).
+    /// SHA256 of the source bytes when loaded from data, otherwise of the
+    /// canonical (sorted-key) encoding of `spec`.
     public let calibrationHash: String
 
     private let polygons: [Zone: [PixelPoint]]
 
-    /// Designated initializer. Validates and indexes the spec; see `LoadError`.
     public init(spec: ZoneSpec) throws {
         try self.init(spec: spec, contentHash: Self.computeCanonicalHash(spec: spec))
     }
@@ -262,9 +245,7 @@ public struct SceneZones: Sendable {
 
     // MARK: Loading
 
-    /// Resolve from environment variables. `SCENE_ZONES_PATH` (file path) is
-    /// preferred; falls back to `SCENE_ZONES_JSON` (inline JSON). Throws
-    /// `LoadError.missingEnv` if neither is set.
+    /// `SCENE_ZONES_PATH` wins over inline `SCENE_ZONES_JSON`.
     public static func loadFromEnv(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> SceneZones {
@@ -304,12 +285,7 @@ public struct SceneZones: Sendable {
 
     // MARK: Public API
 
-    /// Returns the set of zones whose polygons contain the given footpoint.
-    /// Uses the standard ray-cast point-in-polygon test (boundary points
-    /// included on bottom/left edges by convention).
-    ///
-    /// Cost: O(zones * vertices). With 9 zones and typical 4-8 vertex polygons
-    /// this is microseconds per call on modern aarch64.
+    /// Zones are allowed to overlap, so a point can be in several.
     public func zoneMembership(forFootpoint pt: PixelPoint) -> Set<Zone> {
         var result: Set<Zone> = []
         for (zone, polygon) in polygons {
@@ -320,18 +296,13 @@ public struct SceneZones: Sendable {
         return result
     }
 
-    /// Convenience overload: take a Detection-shaped axis-aligned bbox and
-    /// route through `PixelPoint.footpoint`.
     public func zoneMembership(forBbox x: Float, y: Float, width: Float, height: Float) -> Set<Zone> {
         zoneMembership(forFootpoint: PixelPoint.footpoint(x: x, y: y, width: width, height: height))
     }
 
-    /// Vertices of a named zone, source-frame coordinates. Returns nil if the
-    /// zone wasn't authored in this ZoneSpec (which is allowed — not every
-    /// camera needs every zone). Mainly for visualization overlays.
+    /// Nil when this spec does not author the zone.
     public func polygon(for zone: Zone) -> [PixelPoint]? { polygons[zone] }
 
-    /// Names of all zones present in this spec.
     public var presentZones: Set<Zone> { Set(polygons.keys) }
 
     // MARK: Errors
@@ -458,9 +429,8 @@ public struct SceneZones: Sendable {
                     reason: "search_radius_px exceeds bounded tap search work"
                 )
             }
-            // Bound the whole periodic NCC pass, not just each landmark. The
-            // matcher examines at most (2rX+1)*(2rY+1) candidate windows and
-            // performs one template-pixel operation per window.
+            // Bound the whole NCC pass, not just each landmark: at most
+            // (2rX+1)*(2rY+1) windows per template pixel.
             let candidateWidth = Int(ceil(scaledRadiusX)) * 2 + 1
             let candidateHeight = Int(ceil(scaledRadiusY)) * 2 + 1
             let candidates = candidateWidth.multipliedReportingOverflow(by: candidateHeight)
@@ -632,11 +602,7 @@ public struct SceneZones: Sendable {
             (abs(o4) <= epsilon && onSegment(c, b, d))
     }
 
-    /// Standard ray-cast even-odd point-in-polygon. Treats degenerate
-    /// horizontal edges as a non-crossing — sufficient for the v2 zone
-    /// authoring workflow (no operator-drawn zones have horizontal edges
-    /// that meaningfully aliased to detection footpoints in reviewed audit
-    /// logs from the production camera).
+    /// Even-odd ray cast. Horizontal edges never count as crossings.
     static func pointInPolygon(_ pt: PixelPoint, polygon poly: [PixelPoint]) -> Bool {
         guard poly.count >= 3 else { return false }
         var inside = false
@@ -644,7 +610,6 @@ public struct SceneZones: Sendable {
         for i in 0..<poly.count {
             let pi = poly[i]
             let pj = poly[j]
-            // Standard ray-cast: only count edges that straddle the y of pt.
             let crossesY = (pi.y > pt.y) != (pj.y > pt.y)
             if crossesY {
                 let denom = pj.y - pi.y
@@ -659,17 +624,8 @@ public struct SceneZones: Sendable {
     }
 
     // MARK: - Polygon-rectangle intersection
-    //
-    // Sutherland-Hodgman: clip the subject polygon by each edge of a convex
-    // clipper polygon (the rectangle), in turn. The clipper must be convex;
-    // the subject can be any polygon. Returns the area of the intersection.
-    //
-    // Used to compute IoZ = area(bbox ∩ zone) / area(zone), a presence
-    // predicate that's robust to footpoint-just-outside-zone for tall+narrow
-    // parked objects.
 
-    /// Signed area via the shoelace formula. Sign depends on vertex order;
-    /// callers should take `abs()`.
+    /// Shoelace formula; the sign depends on vertex order.
     public static func polygonSignedArea(_ poly: [PixelPoint]) -> Double {
         guard poly.count >= 3 else { return 0 }
         var s = 0.0
@@ -681,14 +637,12 @@ public struct SceneZones: Sendable {
         return s / 2
     }
 
-    /// Absolute polygon area. 0 for degenerate polygons (< 3 vertices).
     public static func polygonArea(_ poly: [PixelPoint]) -> Double {
         abs(polygonSignedArea(poly))
     }
 
-    /// Compute the area of intersection between an axis-aligned bbox and an
-    /// arbitrary polygon (the zone). Uses Sutherland-Hodgman with the bbox as
-    /// the clipper (always convex). Returns 0 for empty / non-overlapping inputs.
+    /// Sutherland-Hodgman with the bbox as the (convex) clipper; the zone
+    /// polygon may be concave.
     public static func bboxPolygonIntersectionArea(
         bboxX x: Float, y: Float, width w: Float, height h: Float,
         polygon poly: [PixelPoint]
@@ -696,28 +650,21 @@ public struct SceneZones: Sendable {
         guard poly.count >= 3, w > 0, h > 0 else { return 0 }
         let x0 = Double(x), y0 = Double(y)
         let x1 = x0 + Double(w), y1 = y0 + Double(h)
-        // Bbox-as-clipper, in CCW order: (x0,y0) (x1,y0) (x1,y1) (x0,y1).
-        // For each clipper edge (a→b), keep vertices on the inside (left of edge)
-        // and add intersection points where the subject crosses out → in or in → out.
-        // The "inside" predicate for each edge:
+        // One (inside, intersection) pair per bbox edge: left, right, top, bottom.
         let edges: [(predicate: (PixelPoint) -> Bool,
                      intersect: (PixelPoint, PixelPoint) -> PixelPoint)] = [
-            // Left edge x = x0: inside is x >= x0
             ({ $0.x >= x0 }, { a, b in
                 let t = (x0 - a.x) / (b.x - a.x)
                 return PixelPoint(x: x0, y: a.y + t * (b.y - a.y))
             }),
-            // Right edge x = x1: inside is x <= x1
             ({ $0.x <= x1 }, { a, b in
                 let t = (x1 - a.x) / (b.x - a.x)
                 return PixelPoint(x: x1, y: a.y + t * (b.y - a.y))
             }),
-            // Top edge y = y0: inside is y >= y0
             ({ $0.y >= y0 }, { a, b in
                 let t = (y0 - a.y) / (b.y - a.y)
                 return PixelPoint(x: a.x + t * (b.x - a.x), y: y0)
             }),
-            // Bottom edge y = y1: inside is y <= y1
             ({ $0.y <= y1 }, { a, b in
                 let t = (y1 - a.y) / (b.y - a.y)
                 return PixelPoint(x: a.x + t * (b.x - a.x), y: y1)
@@ -746,9 +693,7 @@ public struct SceneZones: Sendable {
         return polygonArea(output)
     }
 
-    /// Intersection-over-zone-area: `area(bbox ∩ zone) / area(zone)`. Robust
-    /// to bbox-size variation across YOLO classes (a tall+narrow motorcycle
-    /// vs a wide+short car). Returns 0 for unknown / empty zones.
+    /// `area(bbox ∩ zone) / area(zone)`; 0 for an unknown or empty zone.
     public func ioZ(forBbox x: Float, y: Float, width w: Float, height h: Float, zone: Zone) -> Double {
         guard let poly = polygons[zone] else { return 0 }
         let zoneArea = Self.polygonArea(poly)
@@ -757,16 +702,13 @@ public struct SceneZones: Sendable {
         return inter / zoneArea
     }
 
-    /// SHA256 of a stable canonical encoding of the spec. Two ZoneSpecs that
-    /// re-encode to the same canonical form produce the same hash regardless
-    /// of source key order.
+    /// Independent of source key order.
     static func computeCanonicalHash(spec: ZoneSpec) -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(spec) else {
-            // Encoding cannot fail for our schema (no NaN/Inf doubles, all
-            // strings UTF-8). If it ever does, treat it as a config bug —
-            // the all-zero hash makes restore reject and forces operator review.
+            // An all-zero hash matches no persisted hash, so a restore that
+            // depends on it is rejected.
             return String(repeating: "0", count: 64)
         }
         let digest = SHA256.hash(data: data)
@@ -800,9 +742,8 @@ public struct ZoneSpecAcknowledgement: Sendable, Codable, Equatable {
     }
 }
 
-/// One process-wide, exact-byte ZoneSpec snapshot. Reload accepts only a newer
-/// revision when bytes differ, preventing two writers from silently rolling
-/// geometry backward. Rollback is performed by saving the old geometry as a
+/// The process-wide ZoneSpec. Changed bytes are accepted only with a newer
+/// revision, so geometry cannot silently roll back; a rollback is saved as a
 /// new revision.
 public final class SceneZonesStore: Sendable {
     public enum ReloadError: Error, Equatable {

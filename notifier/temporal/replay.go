@@ -18,12 +18,10 @@ import (
 var replayEpoch = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // checkpointCuts selects how the faulted "checkpoint" run materializes its
-// durable cuts. Production writes on the periodic ticker
-// AND at the frame boundary after a semantic transition, so Replay models
-// both. The single-materialization values exist for the Stage 1 equivalence
-// gate: the committed restart fixtures must produce identical green results
-// whether only the implicit periodic grid or only the explicit markers plus
-// transition cuts carry the pre-crash state.
+// durable cuts. Production writes on the periodic ticker and at the frame
+// boundary after a semantic transition, so Replay models both. The
+// single-source values let tests check that the restart fixtures pass with
+// either source alone.
 type checkpointCuts int
 
 const (
@@ -39,12 +37,10 @@ const (
 // markers are honored under every materialization.
 const productionCuts = cutsPeriodic | cutsTransitions
 
-// transitionSignature summarizes exactly the state whose change marks a frame
-// dirty in production: emitted machine/person-alert
-// events, interaction decisions, candidate open/close, the person-alert
-// deadline (a suppressed fire clears it without an event), and the
-// lightning-freeze deadline. Freeze expiry is passive time passage, not a
-// write trigger, so only a freeze EXTENSION counts as a transition.
+// transitionSignature summarizes the state whose change marks a frame dirty
+// in production: emitted events, interaction decisions, candidate open/close,
+// the person-alert deadline, and the lightning-freeze deadline (only an
+// extension counts; expiry is passive).
 type transitionSignature struct {
 	events        int
 	decisions     int
@@ -554,12 +550,9 @@ func run(trace Trace, faulted bool, restartMode string, cuts checkpointCuts) (Ru
 		}
 		return nil
 	}
-	// Transition-triggered cuts mirror production's frame-boundary capture:
-	// a frame whose processing changed semantic state
-	// is followed by a durable cut of that same frame's state. The signature
-	// is compared across the whole record stream, so a timer fire that lands
-	// between observations (production: the AfterFunc goroutine marks dirty)
-	// is captured at the next frame boundary exactly as the live saver does.
+	// Transition-triggered cuts mirror production's frame-boundary capture,
+	// including timer fires between observations, which are captured at the
+	// next frame boundary.
 	lastSignature := d.transitionSignature()
 	transitionCut := func() error {
 		if cuts&cutsTransitions == 0 {

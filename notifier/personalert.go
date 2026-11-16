@@ -1,29 +1,17 @@
 // personalert.go — the PERSON_AT_BIKE dwell alert.
 //
-// Trigger timing (rework):
+// PERSON_AT_BIKE must fire while the person is still at the bike. The person
+// machine's EventGone fires personDwellWindow after the zone clears, so the
+// alert is driven off its PRESENT/ABSENT edges instead:
 //
-// PERSON_AT_BIKE is a theft signal. It MUST fire WHILE a person is still at the
-// bike, not after they leave. The person dwellfsm.Machine (EMA-smoothed,
-// hysteretic — see personMachineConfig) is excellent at deciding *stable
-// presence* through detection gaps, but its EventGone fires ~personDwellWindow
-// AFTER the zone goes clear — i.e. after the person has already left. That is
-// backwards for an alert.
-//
-// So the FSM is kept only as the presence oracle: we drive the alert off its
-// PRESENT/ABSENT edges instead of its GONE edge.
-//
-//	person machine → EventPresent  : arm a personDwellWindow (15s) timer
-//	person machine → EventAbsent   : disarm the timer (person left before 15s)
+//	person machine → EventPresent  : arm a personDwellWindow timer
+//	person machine → EventAbsent   : disarm the timer
 //	timer fires (person still present, bike present, rate-limit ok)
-//	                               : PERSON_AT_BIKE ntfy + hub/history event,
-//	                                 emitted while the person is on scene
+//	                               : PERSON_AT_BIKE push + hub/history event
 //
-// dwellfsm.Machine itself only times absence→GONE, so the "present for ≥15s"
-// timer lives here in the notifier. It is a time.AfterFunc — self-contained,
-// cancellable, and independent of whether a detection frame happens to land at
-// exactly t+15s (frames can gap for seconds). The AfterFunc callback runs on its
-// own goroutine, so every field it touches is guarded by mu; the SSE ingest
-// goroutine (which delivers the OnEvent edges) takes the same lock.
+// The timer is a time.AfterFunc so it does not depend on a frame landing at
+// the deadline. Its callback runs on its own goroutine, so every field it
+// touches is guarded by mu, which the ingest goroutine also takes.
 package main
 
 import (
@@ -62,14 +50,9 @@ func alertMetadata() map[string]string {
 // fire without a real HTTP POST. The production implementation posts to ntfy.
 type ntfyEmitter func(ctx context.Context, e dwellfsm.Event) error
 
-// newNtfyEmitter returns an ntfyEmitter that POSTs a PERSON_AT_BIKE push to
-// ntfy.sh WITH the "It's me — riding out" Action button.
-//
-// It publishes through the ntfy Client directly rather than the Sink, because
-// the vendored Sink.post drops the Actions header (its EventConfig carries no
-// Actions field) — the Client's Message is the only path that carries it. The
-// button POSTs to the snooze endpoint via the proxy so an owner ride-out can be
-// acknowledged straight from the push (see snoozeActionHeader).
+// newNtfyEmitter returns an ntfyEmitter that posts the PERSON_AT_BIKE push
+// with the ride-out Action button. It uses the ntfy Client directly because
+// the Sink drops the Actions header.
 func newNtfyEmitter(log *slog.Logger, cfg config) ntfyEmitter {
 	client := ntfysink.NewClient(nil, strings.TrimRight(cfg.NtfyBaseURL, "/"), cfg.NtfyTopic, 5*time.Second)
 	return func(ctx context.Context, e dwellfsm.Event) error {
@@ -93,12 +76,12 @@ func newNtfyEmitter(log *slog.Logger, cfg config) ntfyEmitter {
 }
 
 // personAtBikeAlerter turns the person machine's presence edges into a
-// dwell-confirmed PERSON_AT_BIKE alert that fires WHILE the person is present.
+// dwell-confirmed PERSON_AT_BIKE alert that fires while the person is present.
 //
-// Concurrency: onEvent runs on the single SSE-ingest goroutine; the AfterFunc
-// callback (fireLocked's caller) runs on its own timer goroutine. mu guards
-// timer, present, and lastFired so the two paths never race. State()
-// reads on the machines are lock-free int reads (documented safe).
+// Concurrency: onEvent runs on the ingest goroutine and the AfterFunc callback
+// on its own timer goroutine; mu guards timer, present and lastFired. The
+// timer path reads bike presence from the bikePresent snapshot, never from
+// bikeM.State().
 type personAtBikeAlerter struct {
 	log     *slog.Logger
 	bikeM   *dwellfsm.Machine
@@ -209,9 +192,8 @@ func newPersonAtBikeAlerter(
 }
 
 // onEvent hooks the person machine's transition stream. It arms a dwell timer on
-// the PRESENT edge and disarms it on the ABSENT edge. EventGone (the old,
-// backwards trigger) is intentionally ignored — the alert no longer fires on
-// absence. Runs on the SSE-ingest goroutine.
+// the PRESENT edge and disarms it on the ABSENT edge; EventGone is ignored.
+// Runs on the ingest goroutine.
 func (a *personAtBikeAlerter) onEvent(e dwellfsm.Event) {
 	switch e.Kind {
 	case dwellfsm.EventPresent:
@@ -325,9 +307,7 @@ func (a *personAtBikeAlerter) fire(epoch uint64, semanticFireAt time.Time) {
 		a.log.Info("person_at_bike_suppressed", "reason", "person_left_before_fire")
 		return
 	}
-	// Rate-limit PERSON_AT_BIKE the same 5 min per kind the FSM applied to the
-	// old EventGone path. Accounted here because the fire no longer flows through
-	// the FSM's own rate-limiter.
+	// The fire bypasses the FSM's rate limiter, so rate-limit here.
 	if a.rateLimit > 0 && !a.lastFired.IsZero() && semanticFireAt.Sub(a.lastFired) < a.rateLimit {
 		a.mu.Unlock()
 		a.log.Info("person_at_bike_suppressed", "reason", "rate_limited")
@@ -356,13 +336,9 @@ func (a *personAtBikeAlerter) fire(epoch uint64, semanticFireAt time.Time) {
 
 	ev := a.alertEvent(semanticFireAt, episodeStart)
 
-	// Ride-out snooze (snooze.go): while snoozed, the phone push is SUPPRESSED but
-	// the event still flows to the hub + history, tagged suppressed=snooze so the
-	// dashboard renders it muted. Suppress if the snooze was active WHEN THIS
-	// EPISODE ARMED (snoozedAtArm) OR is active now — the former closes the window
-	// where a ride-out's own return auto-rearms the snooze between arm and fire,
-	// which would otherwise let this dwell's push through. The live read is a
-	// lock-free RWMutex read, safe on the timer goroutine.
+	// Suppress if a snooze was active when this episode armed or is active
+	// now. The arm-time check covers a ride-out whose return clears the snooze
+	// between arm and fire. Snoozed() is safe on the timer goroutine.
 	suppressed := snoozedAtArm || (a.snooze != nil && a.snooze.Snoozed())
 	if suppressed {
 		markSuppressed(ev.Metadata)

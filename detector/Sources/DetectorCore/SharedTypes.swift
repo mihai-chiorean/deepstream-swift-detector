@@ -1,39 +1,21 @@
 // SharedTypes.swift
-// Detection, MotionEvent, FrameTiming, and DetectionFrame — shared types used
-// by TriggerEngine and testable without CGStreamer.
-//
-// The Detector executable imports DetectorCore, so these types are visible
-// there as public.  GStreamerFrameReader.swift and MotionDiffReader.swift no
-// longer redefine them — they rely on this module instead.
-//
-// Keep this file free of any GStreamer, glib, or DeepStream imports.
+// Value types that cross from the pipeline into DetectorCore. Keep this file
+// free of GStreamer, GLib and DeepStream imports so it stays testable.
 
 // MARK: - Detection
 
-/// A single object detection produced by nvinfer + nvtracker.
-///
-/// Coordinates are in source-frame pixel space (top-left origin), as reported
-/// by nvtracker. trackId is nil when the object has not yet been confirmed by
-/// the tracker (trackerId == UINT64_MAX from the C shim); real IDs start at 0.
+/// One nvinfer + nvtracker detection in source-frame pixels (top-left origin).
 public struct Detection: Sendable {
-    /// Top-left corner x coordinate (source-frame pixels).
     public var x: Float
-    /// Top-left corner y coordinate (source-frame pixels).
     public var y: Float
-    /// Bounding box width (pixels).
     public var width: Float
-    /// Bounding box height (pixels).
     public var height: Float
-    /// Class index (0-based) from the model's label set (labels.txt), as
-    /// reported by nvinfer + custom bbox parser. See
-    /// `TriggerEngine.className(for:)` for the canonical id↔name mapping.
+    /// Index into labels.txt.
     public var classId: Int
-    /// Detection confidence score (0–1), from the YOLO26 custom bbox parser.
     public var confidence: Float
-    /// Optional tracker-assigned identity; nil when the C shim reports the
-    /// UINT64_MAX "unassigned" sentinel. Tracker IDs start at 0.
+    /// Nil when the C shim reports the UINT64_MAX "unassigned" sentinel.
+    /// Tracker IDs start at 0, so 0 is a real ID.
     public var trackId: Int?
-    /// Pipeline frame number (monotonically increasing per stream).
     public var frameNum: Int
 
     public init(
@@ -55,16 +37,10 @@ public struct Detection: Sendable {
 
 // MARK: - TrackerEvidence
 
-/// Per-object tracker evidence extracted alongside the detections
-/// (object-metadata observer mode).
-///
-/// One entry per NvDsObjectMeta the C shim walks. An object without a detector
-/// association this frame may still be an ACTIVE tracker-only object; this
-/// surface deliberately does not infer DeepStream's ACTIVE/INACTIVE state.
-/// The evidence reaches the wire only when TRACKER_EVIDENCE_MODE=observe;
-/// nothing in the detector consumes it.
+/// One entry per NvDsObjectMeta the C shim walks, emitted only when
+/// TRACKER_EVIDENCE_MODE=observe. It does not infer DeepStream's
+/// ACTIVE/INACTIVE state: an object with no detector match may still be ACTIVE.
 public struct TrackerEvidence: Sendable {
-    /// Axis-aligned bbox in source-frame pixel space (top-left origin).
     public struct Bbox: Sendable, Equatable {
         public var x: Float
         public var y: Float
@@ -76,29 +52,18 @@ public struct TrackerEvidence: Sendable {
         }
     }
 
-    /// Tracker-assigned identity; nil when the C shim reports the UINT64_MAX
-    /// "unassigned" sentinel. Tracker IDs start at 0 (same as Detection).
+    /// Same convention as `Detection.trackId`.
     public var trackId: UInt64?
-    /// Class index, same schema as Detection.classId.
     public var classId: Int
-    /// Detector confidence as reported in NvDsObjectMeta.confidence. nvtracker
-    /// writes its -0.1 sentinel here when no detector object was associated
-    /// this frame. That sentinel alone does not identify an INACTIVE/shadow
-    /// track.
+    /// NvDsObjectMeta.confidence; nvtracker writes -0.1 when no detector
+    /// object was associated this frame.
     public var detectorConfidence: Float
-    /// NvDCF's own state-estimation confidence
-    /// (NvDsObjectMeta.tracker_confidence) — a separate signal from the
-    /// detector confidence above.
+    /// NvDsObjectMeta.tracker_confidence.
     public var trackerConfidence: Float
-    /// True when the detector produced a bbox for this object this frame;
-    /// false when no detector bbox is attached. This says nothing by itself
-    /// about whether the tracker state is ACTIVE or INACTIVE.
     public var detectedThisFrame: Bool
-    /// Raw tracker bbox (NvDsObjectMeta.tracker_bbox_info.org_bbox_coords),
-    /// distinct from the clipped display/legacy bbox in rect_params.
+    /// tracker_bbox_info.org_bbox_coords, not the clipped rect_params box.
     public var trackerBbox: Bbox
-    /// Raw detector bbox (detector_bbox_info.org_bbox_coords). nil when
-    /// detectedThisFrame is false.
+    /// detector_bbox_info.org_bbox_coords; nil when detectedThisFrame is false.
     public var detectorBbox: Bbox?
 
     public init(
@@ -139,9 +104,7 @@ public enum TrackerRawState: Int32, Sendable, Equatable, CaseIterable {
     }
 }
 
-/// Why authoritative tracker shadow-list evidence is or is not available for
-/// one frame. Missing includes normal metadata-pool omission. Malformed and
-/// truncated are fail-closed validation outcomes; neither carries tracks.
+/// Malformed and truncated metadata fail closed and carry no tracks.
 public enum TrackerShadowMetaAvailability: String, Sendable, Equatable, CaseIterable {
     case available
     case missing
@@ -211,34 +174,25 @@ public struct TrackerShadowEvidence: Sendable, Equatable {
 
 // MARK: - FrameTiming
 
-/// Per-frame component latency values extracted from DeepStream's
-/// NVDS_LATENCY_MEASUREMENT_META batch user-metas.
-///
-/// All fields are 0 when NVDS_ENABLE_COMPONENT_LATENCY_MEASUREMENT is not set.
-/// ptsNs is -1 when the buffer carries no PTS (GST_CLOCK_TIME_NONE).
+/// Component latencies from NVDS_LATENCY_MEASUREMENT_META; all 0 unless
+/// NVDS_ENABLE_COMPONENT_LATENCY_MEASUREMENT is set. -1 marks a missing value.
 public struct FrameTiming: Sendable {
     public var decodeMs: Double
     public var streammuxMs: Double
     public var inferenceMs: Double
-    /// streammuxMs + inferenceMs. Kept for backwards-compat (monitor.html).
+    /// streammuxMs + inferenceMs.
     public var preprocessMs: Double
     public var postprocessMs: Double
-    /// Buffer PTS in nanoseconds. -1 if not available.
     public var ptsNs: Int64
-    /// Legacy diagnostic: ptsNs * 90 / 1_000_000. This is not a raw RTP
-    /// header timestamp and must never authorize an overlay draw.
+    /// ptsNs * 90 / 1_000_000. Not the RTP header timestamp; never use it to
+    /// match an overlay to a video frame.
     public var rtpTimestamp90k: Int64
-    /// NvDsFrameMeta.frame_num, carried at frame level so zero-detection
-    /// frames still report a real frame number. -1 if not available.
+    /// NvDsFrameMeta.frame_num, so frames without detections still carry one.
     public var frameNum: Int64
-    /// NvDsFrameMeta.bInferDone: 1 when nvinfer ran inference on this frame,
-    /// 0 when it skipped (interval > 0 frame skipping). Constant 1 today at
-    /// interval=0; exported as an evidence-quality guard.
-    /// -1 if not available (no frame meta) — evidence unavailable.
+    /// NvDsFrameMeta.bInferDone: 0 when nvinfer skipped the frame.
     public var bInferDone: Int32
-    /// Dark (observe-only) evidence read from the source RTP header and correlated
-    /// through parser, decoder, nvstreammux, inference, and tracker. It is not
-    /// serialized until relay epoch/equality qualification lands separately.
+    /// Observe-only identity from the source RTP header, carried through the
+    /// pipeline. Not serialized.
     public var rawRTPIdentity: RawRTPFrameIdentity
 
     public init(
@@ -260,20 +214,14 @@ public struct FrameTiming: Sendable {
 
 // MARK: - DetectionFrame
 
-/// One frame's output: detection list + end-to-end pipeline latency.
 public struct DetectionFrame: Sendable {
     public let detections: [Detection]
     public let frameLatencyNs: UInt64
     public let timing: FrameTiming
-    /// one object-level evidence entry per object the C shim walked,
-    /// tracker-only objects included. The legacy `detections` array remains
-    /// unchanged; this observer never removes objects from it.
-    /// Broadcast only when TRACKER_EVIDENCE_MODE=observe; no alerting path
-    /// reads it. Empty on frames built by older call sites.
+    /// Includes tracker-only objects; `detections` is unaffected by it.
     public let trackerEvidence: [TrackerEvidence]
-    /// Authoritative state records from DS7.1 shadow-list batch user meta.
-    /// Separate from trackerEvidence/NvDsObjectMeta so ACTIVE is never
-    /// fabricated when the raw tracker state is unavailable.
+    /// Raw tracker states from the shadow-list batch meta, kept separate so
+    /// ACTIVE is never inferred when that metadata is unavailable.
     public let trackerShadowEvidence: TrackerShadowEvidence?
 
     public init(
@@ -291,27 +239,17 @@ public struct DetectionFrame: Sendable {
 
 // MARK: - MotionEvent
 
-/// A whole-frame motion detection from the low-res tap branch.
-///
-/// Coordinates are in source-frame pixel space (top-left origin), scaled back
-/// from the 320×180 tap by the C shim before yielding to Swift.
-/// Only the largest blob per frame is emitted.
+/// The largest motion blob in one 320×180 tap frame, rescaled by the C shim
+/// to source-frame pixels.
 public struct MotionEvent: Sendable {
-    /// Wall-clock time of the buffer (seconds since Unix epoch).
+    /// Seconds since the Unix epoch.
     public var t: Double
-    /// Bounding box of the largest detected blob in source-frame pixels.
     public var blobBbox: BlobBbox
-    /// Blob area in source-frame pixels (post-rescale). Primary noise gate.
     public var areaPx: Int
-    /// Peak absolute luma difference within the blob (0–255).
     public var peakIntensity: UInt8
-    /// Total foreground pixels in the 320×180 tap frame (before source-frame rescale).
-    /// Used by GlobalChangeGuard to classify whole-frame lighting changes.
-    /// Value of 0 means the field was not populated (older C shim).
+    /// Foreground pixels in the tap frame, for GlobalChangeGuard. 0 means unset.
     public var fgPixelCount: Int
-    /// Total pixels in the tap frame (320×180 = 57 600).
-    /// Provided by the C shim alongside fgPixelCount for the fg/total ratio.
-    /// Value of 0 means the field was not populated (older C shim).
+    /// Pixels in the tap frame. 0 means unset.
     public var totalPixels: Int
 
     public struct BlobBbox: Sendable {

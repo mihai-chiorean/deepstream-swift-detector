@@ -201,7 +201,7 @@ func TestHistoryBackends_DescriptionFailureAndRetryStayEquivalent(t *testing.T) 
 
 // TestHistoryBackends_ImportedLegacyServesIdentical compares serving from a
 // pre-existing legacy JSONL file: the JSONL store reads it in place, the
-// SQLite store one-shot imports it (Stage 1). The file carries only original
+// SQLite store imports it once. The file carries only original
 // records (including one with no event_id, which must serve event_id:"" on
 // both) so the responses must be byte-identical.
 func TestHistoryBackends_ImportedLegacyServesIdentical(t *testing.T) {

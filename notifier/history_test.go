@@ -251,7 +251,7 @@ func TestHistorySink_TeesToStore(t *testing.T) {
 }
 
 // TestEventStore_StopDrainsFinalAppend proves the store's final synchronous
-// drain (FINDING #4) persists an event appended right before Stop — the pinned-
+// drain persists an event appended right before Stop — the pinned-
 // clip amendment appended by the last worker at shutdown must never be lost.
 func TestEventStore_StopDrainsFinalAppend(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "events.jsonl")
@@ -286,7 +286,7 @@ func TestEventStore_StopDrainsFinalAppend(t *testing.T) {
 }
 
 // TestEventStore_ShutdownOrdering_PinnerBeforeStore proves the main shutdown
-// ordering (FINDING #4): a pin worker that appends its amendment survives to the
+// ordering: a pin worker that appends its amendment survives to the
 // JSONL when pinner.Stop() is awaited BEFORE store.Stop(). It exercises the real
 // pinner against a fake mediamtx so the amendment is produced by the same async
 // path production uses.

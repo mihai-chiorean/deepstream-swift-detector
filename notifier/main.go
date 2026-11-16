@@ -1,35 +1,25 @@
-// notifier: residential-surveillance sidecar — consumes detector SSE
-// (http://127.0.0.1:9090/api/detections/stream), or the MQTT detections
-// topic when DETECTIONS_TRANSPORT=mqtt (see mqtt.go), and POSTs
-// ntfy.sh notifications when:
+// notifier consumes detector frames over SSE (or MQTT with
+// DETECTIONS_TRANSPORT=mqtt) and posts ntfy notifications when:
 //
 //   - BIKE_GONE: the motorcycle has been absent from motorcycle_zone for 60 s
-//     (EMA-smoothed IoZ presence detector via dwellfsm.Machine).
-//   - PERSON_AT_BIKE: a person centroid has been in motorcycle_buffer_zone
-//     for 15 s continuously and is STILL there, AND the bike machine is
-//     currently PRESENT. This is a theft signal, so it fires WHILE the person
-//     is on scene (a dwell timer armed on the person machine's PRESENT edge and
-//     cancelled on ABSENT) — not on the departure edge. See personalert.go.
+//     (EMA-smoothed IoZ presence via dwellfsm.Machine).
+//   - PERSON_AT_BIKE: a person centroid has been in motorcycle_buffer_zone for
+//     15 s, is still there, and the bike is PRESENT. It fires while the person
+//     is on scene (personalert.go).
 //   - INTERACTION_OBSERVED: sustained person-bike proximity followed by an
-//     observable cover-state transition, strong local change with motion, or
+//     observable cover-state change, strong local change with motion, or
 //     motion and bike departure. Posture and track loss are supporting-only.
 //
-// Runs as a container on the Jetson alongside the detector.
+// Class IDs follow labels.txt (not COCO): covered_motorcycle=0,
+// uncovered_motorcycle=1, person=3.
 //
-// Class IDs (11-class schema — NOT COCO):
-//
-//	covered_motorcycle   = 0   (labels.txt line 1)
-//	uncovered_motorcycle = 1   (labels.txt line 2)
-//	person               = 3   (labels.txt line 4)
-//
-// SSE schema (per detector HTTPServer.swift and DetectionBroadcaster.swift):
+// Frame schema (detector DetectionBroadcaster.swift):
 //
 //	data: {"frameNum":N,"ptsNs":...,"rtpTimestamp90k":...,"timestampMs":...,
 //	       "detections":[{"classId":2,"confidence":0.87,
 //	                      "x":100,"y":200,"w":150,"h":80,"trackId":3}]}
 //
-// Detections are top-left + width/height in source image pixel space
-// (1920x1080) — NOT [x1,y1,x2,y2]. We convert internally.
+// Boxes are top-left + width/height in source pixels, not [x1,y1,x2,y2].
 package main
 
 import (
@@ -62,18 +52,14 @@ import (
 	"github.com/mihai-chiorean/swift-edge-vision/notifier/restartcheckpoint"
 )
 
-// Class IDs — hardcoded per 11-class labels.txt ordering.
-// covered_motorcycle=0, uncovered_motorcycle=1, person=3. NOT COCO.
-// Both motorcycle variants feed the bike FSM; see isBikeClass().
+// Class IDs from labels.txt. Both motorcycle variants feed the bike FSM.
 const (
 	classCoveredMotorcycle   = 0
 	classUncoveredMotorcycle = 1
 	classPerson              = 3
 
-	// These values mirror nvinfer_config.txt for observability only. They never
-	// admit or reject a detection in the notifier; a contract test keeps them
-	// synchronized with the detector configuration. The detector remains the
-	// sole class-specific confidence authority.
+	// Mirrors of nvinfer_config.txt thresholds, for observability only; a
+	// contract test keeps them in sync. They never gate a detection here.
 	detectorCoveredMotorcycleConfidenceMin   = 0.10
 	detectorUncoveredMotorcycleConfidenceMin = 0.45
 	detectorPersonConfidenceMin              = 0.25
@@ -94,42 +80,19 @@ const (
 	rateLimitPerEventKind = presence.RateLimit
 	zonesReloadInterval   = 30 * time.Second
 
-	// Person-dwell smoothing (MIT person-dwell robustness).
-	//
-	// The person path mirrors the bike path: a binary centroid-in-buffer-zone
-	// indicator (1.0 == a person is present in motorcycle_buffer_zone, 0.0 ==
-	// empty) is fed to a dwellfsm.Machine that EMA-smooths it and applies
-	// hysteresis, exactly as bikeM does with its IoZ indicator. The machine is
-	// used only as a stable presence oracle: its flicker-tolerant PRESENT/ABSENT
-	// edges drive the PERSON_AT_BIKE dwell timer in the notifier (personalert.go).
-	// PERSON_AT_BIKE fires WHILE the person is present — personDwellWindow after
-	// the PRESENT edge, if they are still there and the bike is present (rate-
-	// limited) — NOT on EventGone, which lags ~personDwellWindow behind the
-	// person's departure and would alert after they had already left.
-	//
-	// Why this fixes the flicker bug: the old config used EMAAlpha 1.0 (no
-	// smoothing), so a single missed frame — routine for a crouching person at
-	// ~0.79 per-frame recall — dropped the raw indicator to 0.0, tripped the
-	// exit threshold, and thrashed PRESENT↔ABSENT, resetting the dwell window
-	// every few frames. Time-aware EMA smoothing (EMATimeConstant, framerate-
-	// independent) holds the smoothed presence high across brief 1-3s gaps so
-	// the machine stays PRESENT and the window is not reset.
-	//
-	// Tuning (see TestPersonDwell*): at ~70% detection density the smoothed
-	// presence settles near 0.70 — well clear of both thresholds. Time constant
-	// tau = 5s; a 3s all-miss gap decays 0.70 by exp(-3/5) ≈ 0.55 (0.70 → ~0.38),
-	// still above personExitThreshold 0.20, so no spurious ABSENT resets the
-	// dwell. Enter 0.35 keeps a single stray frame from latching presence.
+	// Person dwell mirrors the bike path: a binary centroid-in-buffer-zone
+	// indicator feeds a dwellfsm.Machine whose PRESENT/ABSENT edges drive the
+	// PERSON_AT_BIKE dwell timer (personalert.go). The alert fires while the
+	// person is still present, not on EventGone, which lags the departure.
+	// Time-aware EMA preserves presence through brief detection gaps; see
+	// TestPersonDwell* for the threshold margins.
 	personEMATimeConstant = presence.PersonEMATimeConstant
 	personEnterThreshold  = presence.PersonEnterThreshold // hysteretic rising edge for person presence
 	personExitThreshold   = presence.PersonExitThreshold  // hysteretic falling edge for person absence
-	// The detector owns class-specific confidence admission. In particular,
-	// covered_motorcycle is deliberately admitted down to 0.10 so its weak
-	// evidence can reach the EMA. The notifier must not silently impose a
-	// second, higher global threshold. A zero default trusts every non-negative
-	// detection emitted by the detector while still excluding DeepStream's
-	// tracker-only sentinel confidence (-0.1). NOTIFIER_CONFIDENCE_MIN remains
-	// available as an explicit additional operator floor.
+	// The detector owns class-specific confidence admission (covered_motorcycle
+	// is admitted down to 0.10). Zero trusts every non-negative detection while
+	// excluding DeepStream's tracker-only sentinel (-0.1).
+	// NOTIFIER_CONFIDENCE_MIN adds an optional operator floor.
 	defaultConfidenceMin = 0.0
 )
 
@@ -140,50 +103,37 @@ type config struct {
 	NtfyBaseURL string
 	ZonesPath   string
 	SSEURL      string
-	// DetectionsTransport selects the detections ingest (dark by
-	// default): "sse" keeps the existing detector SSE consumer;
-	// "mqtt" subscribes to the broker's detections + detector-health topics
-	// instead. Unknown DETECTIONS_TRANSPORT values normalize to "sse" — the
-	// proven default — so a typo can never dark the alert path.
+	// DetectionsTransport is "sse" (default) or "mqtt". Unknown values
+	// normalize to "sse" so a typo cannot disable the alert path.
 	DetectionsTransport string
-	// MQTTBrokerHost/MQTTBrokerPort locate the mosquitto broker (same env
-	// names as the detector's dual-publish side). Loopback defaults: broker
-	// and notifier share the Nano under host networking.
+	// MQTTBrokerHost/MQTTBrokerPort locate the broker (same env names as the
+	// detector publisher).
 	MQTTBrokerHost string
 	MQTTBrokerPort string
-	// MQTTTopicPrefix is the we/<camera> topic prefix.
+	// MQTTTopicPrefix is the per-camera topic prefix.
 	MQTTTopicPrefix string
-	// MQTTClientID is this consumer's broker session identity
-	// (MQTT_CLIENT_ID). Client IDs are session keys: the broker takes over —
-	// disconnects — an existing session when a new client connects with the
-	// same ID, so a shadow/canary notifier must run with its own
-	// MQTT_CLIENT_ID or it would evict the production consumer's session.
-	// Same contract as the detector publisher's MQTT_CLIENT_ID.
+	// MQTTClientID is the broker session identity. The broker disconnects an
+	// existing session when another client connects with the same ID, so a
+	// second notifier instance needs its own MQTT_CLIENT_ID.
 	MQTTClientID string
 	EventsListen string
 	HistoryPath  string
-	// HistoryBackend selects the durable event-history engine (dark by
-	// default): "jsonl" keeps the existing append-only JSONL store;
-	// "sqlite" enables the WAL-mode SQLite store with the alert-class no-shed
-	// admission policy. Unknown EVENTS_HISTORY_BACKEND values normalize to
-	// "jsonl" — the proven default — so a typo can never switch storage engines.
+	// HistoryBackend is "jsonl" (default, append-only file) or "sqlite"
+	// (WAL-mode store that never sheds alert-class events). Unknown values
+	// normalize to "jsonl".
 	HistoryBackend string
-	// HistoryDBPath is the SQLite database path (EVENTS_HISTORY_DB) used when
-	// HistoryBackend is "sqlite". HistoryPath (EVENTS_HISTORY_PATH) stays
-	// honored as the Stage 1 one-shot import source and the -export-jsonl
+	// HistoryDBPath is the SQLite path used when HistoryBackend is "sqlite".
+	// HistoryPath is then the one-shot import source and the -export-jsonl
 	// target.
 	HistoryDBPath string
-	// HistoryV2Enabled exposes the additive, SQLite-only immutable source-sync
-	// API. It stays dark unless HISTORY_V2_ENABLED=1; enabling it while the
-	// JSONL backend is selected serves a typed 503 rather than a false empty
-	// history.
+	// HistoryV2Enabled exposes the SQLite-only source-sync API. With the JSONL
+	// backend the route serves a typed 503 rather than an empty history.
 	HistoryV2Enabled bool
-	// HistoryV2Token is a dedicated builder-BFF bearer credential. It is never
-	// logged and an absent/weak value makes the enabled route return typed 503.
+	// HistoryV2Token is the bearer credential for the v2 API. It is never
+	// logged; an absent or weak value makes the route return a typed 503.
 	HistoryV2Token string
-	// ConfidenceMin is an optional additional global floor applied after the
-	// detector's class-specific thresholds. Its production default is zero so
-	// the detector remains the confidence-admission authority.
+	// ConfidenceMin is an optional global floor applied after the detector's
+	// class-specific thresholds. Default zero.
 	ConfidenceMin           float64
 	Debug                   bool
 	StateCheckpointPath     string
@@ -191,48 +141,34 @@ type config struct {
 	StateCheckpointMaxAge   time.Duration
 	StateCheckpointDisabled bool
 
-	// FeedDownAfter is the no-frames grace period before the notifier declares
-	// the camera feed down, freezes the dwell machines, and pauses alerts (see
-	// feedloss.go). Guards against the dead-feed → false BIKE_GONE storm. Whole
-	// seconds via FEED_DOWN_AFTER; default feedDownDefault (30s).
+	// FeedDownAfter is the no-frames grace period before the feed is declared
+	// down, the dwell machines freeze and alerts pause (feedloss.go), so a dead
+	// feed cannot produce BIKE_GONE. Whole seconds via FEED_DOWN_AFTER.
 	FeedDownAfter time.Duration
-	// FeedRestorePush, when set (FEED_RESTORE_PUSH=1), sends a camera_restored
-	// ntfy push on feed recovery. Default off: the restore event always reaches
-	// the hub + history, but a phone buzz on every recovery of a flapping camera
-	// is noise.
+	// FeedRestorePush (FEED_RESTORE_PUSH=1) also pushes camera_restored to
+	// ntfy. The restore event always reaches the hub and history.
 	FeedRestorePush bool
 
-	// SnoozeToken gates POST /api/snooze[/clear]. Baked into the ntfy Action
-	// button URL. Empty ⇒ the mutating routes FAIL CLOSED (503) unless
-	// SnoozeAllowOpen is set — an unset token must never silently leave a
-	// proxy-exposed alert-suppression endpoint wide open.
+	// SnoozeToken gates POST /api/snooze[/clear]. Empty ⇒ the mutating routes
+	// fail closed (503) unless SnoozeAllowOpen is set.
 	SnoozeToken string
 	// SnoozeAllowOpen (SNOOZE_ALLOW_OPEN=1) is a dev-only opt-in to run the
 	// mutating snooze routes open despite an empty SnoozeToken. Loud at startup.
 	SnoozeAllowOpen bool
-	// SnoozeActionBaseURL is the reachable-from-the-phone base the alert push's
-	// "It's me — riding out" button POSTs to. It points at the PROXY's
-	// unauthenticated, capability-gated action route (/api/snooze/action) — the
-	// phone carries no Firebase token — NOT the notifier's own :9093. Empty ⇒ no
-	// Action button is attached.
+	// SnoozeActionBaseURL is the phone-reachable base the push's snooze button
+	// POSTs to: a proxy's ticket-gated /api/snooze/action route, not the
+	// notifier itself. Empty ⇒ no Action button.
 	SnoozeActionBaseURL string
-	// SnoozeActionSecret is the HMAC secret used to mint short-lived, signed action
-	// TICKETS baked into the button URL as ?ticket= (see snooze_ticket.go). Because
-	// the button URL travels through a public ntfy topic, a reusable capability
-	// would be world-readable and replayable; a per-push signed ticket expires in
-	// minutes instead. The proxy's SNOOZE_ACTION_SECRET must match. Empty ⇒ the
-	// button carries no ticket (the proxy action route will reject it).
+	// SnoozeActionSecret signs the short-lived ?ticket= on the button URL
+	// (snooze_ticket.go). The URL crosses a public ntfy topic, so it must not
+	// carry a reusable capability. The proxy's SNOOZE_ACTION_SECRET must match.
 	SnoozeActionSecret string
-	// DashboardBaseURL is the phone-reachable dashboard root that every
-	// alert-class push points its ntfy Click header at, with ?event=<event_id>
-	// appended so tapping the notification body deep-links straight to that
-	// event in the history view (clip auto-plays if pinned). Empty ⇒ no
-	// Click header is attached (pushes still deliver, just no deep link).
+	// DashboardBaseURL is the dashboard root used for the ntfy Click deep link
+	// (?event=<event_id>). Empty ⇒ no Click header.
 	DashboardBaseURL string
-	// MotorcycleObservationMode selects the single qualified bike path:
-	// off preserves legacy Update exactly; shadow compares the validity-aware
-	// candidate without authoritative sinks; active switches authority to that
-	// same candidate. Promotion to active is an operational gate.
+	// MotorcycleObservationMode: "off" uses the plain IoZ update; "shadow" runs
+	// the validity-aware candidate without authoritative sinks; "active" makes
+	// that candidate authoritative.
 	MotorcycleObservationMode string
 }
 
@@ -322,12 +258,8 @@ func loadConfig() config {
 	}
 }
 
-// clickURL builds the ntfy Click-header target for an alert push: the dashboard
-// root with the event id in a ?event= query param so tapping the notification
-// body deep-links to that exact event in the history view. Returns "" when the
-// base or eventID is empty (the caller then omits the Click header entirely).
-// The base may or may not carry a trailing slash or an existing query; both are
-// handled so the resulting URL is always well-formed.
+// clickURL returns base with ?event=<eventID> (or &event= when base already
+// has a query), or "" when either input is empty.
 func clickURL(base, eventID string) string {
 	if base == "" || eventID == "" {
 		return ""
@@ -408,14 +340,11 @@ type loadedZones struct {
 	contentHash string // exact-byte SHA-256 shared with detector
 }
 
-// zoneGeomHash returns a stable hex SHA-256 over exactly the two polygons the
-// notifier consumes. Deterministic: the same geometry always hashes the same,
-// independent of surrounding-file whitespace, key order, or unrelated zones.
+// zoneGeomHash returns a hex SHA-256 over the two consumed polygons,
+// independent of file formatting and unrelated zones.
 func zoneGeomHash(bikePoly, bufferPoly [][2]float64) string {
 	h := sha256.New()
-	// A tiny self-describing framing keeps the two polygons unambiguous so a
-	// point moving from the end of one polygon to the start of the other can
-	// never collide to the same digest.
+	// Length-prefixed framing keeps the two polygons unambiguous.
 	writePoly := func(tag string, poly [][2]float64) {
 		fmt.Fprintf(h, "%s:%d;", tag, len(poly))
 		for _, p := range poly {
@@ -694,52 +623,33 @@ type frame struct {
 	PtsNs       int64       `json:"ptsNs"`
 	TimestampMs int64       `json:"timestampMs"`
 	Detections  []detection `json:"detections"`
-	// GlobalChange is the detector's lightning-guard flag: true when this frame
-	// underwent a whole-frame content change (a lightning flash, an auto-exposure
-	// swing) that spawns phantom detections, drops real tracks, and warps aspect
-	// ratios for a beat. Absent (the field's zero value, false) on detectors that
-	// don't emit it yet — the guard is coded defensively so an old detector schema
-	// is simply never frozen. See onFrame's interaction-evidence freeze gate.
+	// GlobalChange is the detector's whole-frame change flag (lightning, an
+	// exposure swing). Absent means false. See onFrame's interaction freeze gate.
 	GlobalChange  bool               `json:"global_change"`
 	SceneValidity *sceneValidityWire `json:"scene_validity"`
-	// TrackerEvidence is the additive tracker-evidence observer block. It remains raw
-	// detector vocabulary at this ingestion layer and is translated exactly
-	// once by motorcycleObservationRuntime.
+	// TrackerEvidence stays in raw detector vocabulary here; only
+	// motorcycleObservationRuntime translates it.
 	TrackerEvidence *trackerEvidenceWire `json:"trackerEvidence"`
 }
 
 // --- frame clock ---
 
-// maxFrameClockSkew bounds how far a detector-reported timestamp may sit from
-// the notifier's own clock before it is considered implausible. Detector and
-// notifier share the device's CLOCK_REALTIME, so genuine skew is transport
-// delay only; anything beyond this is a broken clock, and arrival time is the
-// safer input.
+// maxFrameClockSkew bounds how far a detector timestamp may sit from the
+// notifier clock before arrival time is used instead. Both read the same
+// device clock, so larger skew means a broken timestamp.
 const maxFrameClockSkew = 5 * time.Minute
 
-// frameClock derives the timestamp the presence machines run on.
+// frameClock derives the timestamp the presence machines run on: the
+// detector's emit time, not delivery time, because a stalled connection
+// delivers bursts with near-identical arrival times that would corrupt dwell
+// math. dwellfsm drops backwards timestamps, so a backwards one is clamped to
+// the last accepted value.
 //
-// The machines' EMA, dwell, and rate-limit math must run on the frame's own
-// clock (the detector stamps timestampMs at emit), not on delivery time: the
-// detector deliberately drops frames for slow consumers (bufferingNewest) and
-// a TCP stall followed by a burst delivery collapses many frames onto
-// near-identical arrival times, corrupting the 60s BIKE_GONE dwell and the
-// person dwell this product exists for.
+// It also records frameNum gaps (missed frames) and regressions (pipeline
+// rebuilds) as metrics only; frameNum <= 0 is not tracked.
 //
-// dwellfsm requires monotonically non-decreasing timestamps (equal accepted,
-// backwards dropped): a backwards detector timestamp is clamped to the last
-// accepted one so the sample still contributes instead of being silently
-// dropped mid-episode.
-//
-// It also watches frameNum continuity. The detector reports a frame-level
-// frame number even on zero-detection frames; a gap means frames the notifier
-// never received, and a regression means the detector rebuilt its pipeline.
-// Both are recorded as metrics only — feed-loss policy stays with
-// feedWatcher. Frames reporting frameNum <= 0 (older detector schema, where
-// zero-detection frames carried 0) are excluded from continuity tracking.
-//
-// Owned by runSSE's ingest goroutine or runMQTT's single delivery worker; it
-// survives reconnects so timestamps stay monotonic across them.
+// Owned by a single ingest goroutine; it survives reconnects so timestamps
+// stay monotonic across them.
 type frameClock struct {
 	metrics              *notifierMetrics
 	lastTs               time.Time
@@ -796,23 +706,13 @@ func (c *frameClock) bump(record func(*notifierMetrics)) {
 
 // --- sink wiring ---
 
-// makeBikeSink returns the bike machine's sole MachineSink: it drives the ride-out
-// snooze off the bike edges, posts the BIKE_GONE ntfy push, and fans the event
-// out to the live hub AND the durable/clip history — all from ONE snooze
-// decision per event, so the push, the hub record, and the durable record can
-// never disagree about whether a GONE was suppressed. Only EventGone posts a
-// push; EventPresent and EventAbsent are logged only.
+// makeBikeSink returns the bike machine's sole MachineSink. It updates the
+// ride-out snooze on every edge, posts the BIKE_GONE push, and publishes to the
+// hub and history. One snooze decision per event is shared by the push, the hub
+// and the durable record, so they cannot disagree about suppression.
 //
-// Ride-out snooze (snooze.go): snooze.onBikeEvent runs on EVERY edge for
-// auto-rearm (it records a GONE under an active snooze and clears the snooze on
-// the following PRESENT — bike home). On EventGone while snoozed the push is
-// SUPPRESSED and the SAME event value (tagged suppressed=snooze) is what reaches
-// both the hub and the clip/history sink — a single Snoozed() read, no TOCTOU.
-//
-// store/pinner may be nil (history / clip layer disabled): the GONE clip-stamp
-// step is skipped and the raw event is persisted as-is (or not at all).
-//
-// The HTTP POST runs in a goroutine to satisfy MachineSink's non-blocking contract.
+// store and pinner may be nil (history or clip layer disabled). The ntfy POST
+// runs in a goroutine because MachineSink.OnEvent must not block.
 func makeBikeSink(log *slog.Logger, cfg config, hub *eventfeed.Hub, store historyStore, pinner *clipPinner, snooze *snoozeState, observationDiagnostics *observationDiagnostics) dwellfsm.MachineSink {
 	client := ntfysink.NewClient(nil, strings.TrimRight(cfg.NtfyBaseURL, "/"), cfg.NtfyTopic, 5*time.Second)
 
@@ -820,11 +720,8 @@ func makeBikeSink(log *slog.Logger, cfg config, hub *eventfeed.Hub, store histor
 		// Attach only the last bounded classifier conclusion. Raw tracker fields
 		// never enter history-v2 or dwellfsm semantics.
 		e = enrichObservationMetadata(e, observationDiagnostics)
-		// Auto-rearm bookkeeping first, on every edge (GONE marks departure,
-		// PRESENT after a departure clears the snooze). Runs on the SSE-ingest
-		// goroutine; snooze owns its own lock. For a GONE the returned flag IS the
-		// suppression decision — recording departure and deciding suppression in one
-		// locked op so they can never disagree (no separate Snoozed() TOCTOU).
+		// For a GONE the returned flag is the suppression decision, taken in the
+		// same locked operation that records the departure.
 		var suppressed bool
 		if snooze != nil {
 			suppressed = snooze.onBikeEvent(e)
@@ -849,8 +746,6 @@ func makeBikeSink(log *slog.Logger, cfg config, hub *eventfeed.Hub, store histor
 			return
 		}
 
-		// suppressed is the single snooze decision for this GONE (from onBikeEvent),
-		// shared by push + hub + history.
 		ev := e
 		if suppressed {
 			// The machine emits nil Metadata; allocate a fresh tagged map so the
@@ -870,10 +765,7 @@ func makeBikeSink(log *slog.Logger, cfg config, hub *eventfeed.Hub, store histor
 					Body:     body,
 					Priority: "default",
 					Tags:     "motorcycle",
-					// Tap the notification body → deep-link to this exact event in
-					// the dashboard history view (same EventID the durable record
-					// carries; see bikeGonePersist). Coexists with any Actions.
-					Click: clickURL(cfg.DashboardBaseURL, e.EventID),
+					Click:    clickURL(cfg.DashboardBaseURL, e.EventID),
 				}); err != nil {
 					log.Warn("bike_gone ntfy failed", "err", err.Error())
 					return
@@ -916,20 +808,10 @@ func bikeGonePersist(log *slog.Logger, store historyStore, pinner *clipPinner, e
 	log.Info("bike_gone_clip_stamped", "event_id", enriched.EventID, "t1", enriched.Metadata[clipMetaT1], "t2", enriched.Metadata[clipMetaT2])
 }
 
-// makePersonSink returns a MachineSink for the person-buffer-zone stream.
-//
-// It does two things per person-machine transition:
-//
-//  1. Tees the RAW present/absent/gone stream to the fan-out hub so the local
-//     SSE feed / dashboard sees the person machine's own timeline unchanged.
-//  2. Drives the PERSON_AT_BIKE dwell alerter off the PRESENT/ABSENT edges.
-//
-// The alert itself no longer fires on EventGone (which is ~personDwellWindow
-// AFTER the person LEAVES — backwards for a theft signal). Instead the alerter
-// arms a dwell timer on PRESENT and fires WHILE the person is still present once
-// they have dwelled personDwellWindow, gated on the bike being present and
-// rate-limited. See personalert.go. The alerter owns the ntfy + hub + history
-// emission of the synthetic PERSON_AT_BIKE event.
+// makePersonSink returns a MachineSink for the person-buffer-zone stream. It
+// tees the raw present/absent/gone stream to the hub and drives the
+// PERSON_AT_BIKE dwell alerter (personalert.go), which owns the alert's ntfy,
+// hub and history emission.
 func makePersonSink(log *slog.Logger, alerter *personAtBikeAlerter, hub *eventfeed.Hub) dwellfsm.MachineSink {
 	drive := dwellfsm.MachineSinkFunc(func(e dwellfsm.Event) {
 		switch e.Kind {
@@ -942,47 +824,24 @@ func makePersonSink(log *slog.Logger, alerter *personAtBikeAlerter, hub *eventfe
 		alerter.onEvent(e)
 	})
 
-	// Tee the raw person stream to the fan-out hub for the local SSE feed. The
-	// hub receives the UNGATED person stream (present/absent/gone); the synthetic
-	// PERSON_AT_BIKE alert is published separately by the alerter when the dwell
-	// completes. Stream identity is stamped by the Machine (WithStreamID).
 	return teeSink(drive, hubSink(hub))
 }
 
 // --- machines construction ---
 
-// personMachineConfig returns the dwellfsm.Config for the person-dwell machine.
-// It is a named constructor (not an inline literal) so tests can build the exact
-// production config and validate the flicker-tolerant dwell behavior against it.
-//
-// The machine mirrors the bike machine: a binary centroid-in-buffer-zone
-// indicator (1.0 == person present) is EMA-smoothed and run through hysteresis.
-// It serves as the presence oracle for the PERSON_AT_BIKE alert: the notifier's
-// personAtBikeAlerter arms a dwell timer on the machine's PRESENT edge and fires
-// WHILE the person is present (see onFrame, makePersonSink, personalert.go). The
-// machine's own EventGone still flows to the raw hub/history feed but no longer
-// drives the alert.
+// personMachineConfig returns the person-dwell machine config, so tests can
+// exercise the exact production settings.
 func personMachineConfig() dwellfsm.Config {
 	return presence.PersonConfig()
 }
 
-// buildMachines constructs the bike and person dwellfsm.Machines.
-// Person machine receives a pointer to the bike machine for the cross-machine
-// gate in makePersonSink. The bike machine must be constructed first.
+// buildMachines constructs the bike and person machines and their alerters.
+// The bike machine is built first because the person alerter gates on it.
 //
-// hub is the fan-out broadcaster for the local SSE event feed; each machine's
-// sink tees every event to it alongside the ntfy path.
-//
-// store, when non-nil, is teed onto both machines' sinks so every emitted event
-// is also appended to the durable JSONL history (served by GET
-// /api/events/history). It carries the full present/absent/gone stream,
-// identical to the live SSE feed.
-//
-// checkpointTrigger, when non-nil, is teed in front of both machines' sinks
-// and handed to the alerters so every semantic transition marks the restart
-// checkpoint dirty. Sinks fire with scene.spatialMu held
-// across the whole frame, so the tee performs only constant-time atomic stores
-// — the capture itself happens later, at the frame boundary, after unlock.
+// store, when non-nil, receives every emitted event. checkpointTrigger, when
+// non-nil, is marked dirty on every transition; sinks run with
+// scene.spatialMu held, so marking is a constant-time atomic store and the
+// capture happens after unlock at the frame boundary.
 func buildMachines(log *slog.Logger, cfg config, hub *eventfeed.Hub, store historyStore, pinner *clipPinner, snooze *snoozeState, checkpointTrigger *checkpointWriteTrigger, observationDiagnostics *observationDiagnostics, metrics *notifierMetrics) (bikeM, personM *dwellfsm.Machine, alerter *personAtBikeAlerter, interactionAlert *interactionAlerter, observationRuntime *motorcycleObservationRuntime, err error) {
 	// withHistory tees the durable history sink onto a machine's primary sink.
 	withHistory := func(primary dwellfsm.MachineSink) dwellfsm.MachineSink {
@@ -1005,11 +864,7 @@ func buildMachines(log *slog.Logger, cfg config, hub *eventfeed.Hub, store histo
 
 	bikeCfg := presence.BikeConfig()
 	bikeSink := markDirty(makeBikeSink(log, cfg, hub, store, pinner, snooze, observationDiagnostics))
-	// Bike machine constructed first; the person alerter references it for the
-	// bike-present gate. WithStreamID makes the library stamp StreamID + a
-	// deterministic EventID on every emitted event (no hand-rolled identity in
-	// the hub sink). makeBikeSink owns the FULL bike fan-out (ntfy + hub +
-	// clip/history) from one snooze decision, so no separate history tee here.
+	// makeBikeSink owns the full bike fan-out, so no history tee here.
 	switch cfg.MotorcycleObservationMode {
 	case "", motorcycleObservationModeOff:
 		bikeM, err = dwellfsm.New(bikeCfg, bikeSink, time.Now, dwellfsm.WithStreamID(bikeStreamID))
@@ -1027,17 +882,12 @@ func buildMachines(log *slog.Logger, cfg config, hub *eventfeed.Hub, store histo
 		return nil, nil, nil, nil, nil, fmt.Errorf("build bike machine: %w", err)
 	}
 
-	// The alerter turns the person machine's PRESENT/ABSENT edges into a
-	// dwell-confirmed PERSON_AT_BIKE alert that fires WHILE the person is
-	// present. It owns the alert's ntfy + hub + history emission; the person
-	// machine's own sink only carries the raw present/absent/gone stream.
 	alerter = newPersonAtBikeAlerter(log, cfg, bikeM, hub, store, pinner, snooze, nil, time.Now)
 	alerter.checkpointTrigger = checkpointTrigger
 	alerter.observationDiagnostics = observationDiagnostics
 
-	// Interaction evidence is independent of the existing bike and person dwell
-	// machines. It consumes the same registered boxes but requires a multi-signal
-	// observable outcome before emitting a high-priority alert.
+	// Interaction evidence is independent of the dwell machines and needs a
+	// multi-signal outcome before alerting.
 	interactionAlert = newInteractionAlerter(log, cfg, alerter, hub, store, pinner, snooze, nil, nil)
 	interactionAlert.checkpointTrigger = checkpointTrigger
 	interactionAlert.observationDiagnostics = observationDiagnostics
@@ -1051,11 +901,8 @@ func buildMachines(log *slog.Logger, cfg config, hub *eventfeed.Hub, store histo
 
 // --- SSE consumer ---
 
-// spatialPipeline bundles the fixed collaborators the SSE ingest loop threads
-// through every frame. One value constructed at startup replaces the previous
-// eleven-parameter signatures on runSSE/consumeSSEOnce/processSpatialFrame/
-// onFrame; the per-frame inputs (frame, timestamps) stay explicit arguments.
-// Nil members mean "disabled" exactly as the nil parameters used to.
+// spatialPipeline bundles the fixed collaborators the ingest loop passes to
+// every frame. Nil members mean "disabled".
 type spatialPipeline struct {
 	log                *slog.Logger
 	cfg                config
@@ -1093,10 +940,8 @@ func (p *spatialPipeline) runSSE(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		// The SSE connection ended (not a shutdown): unambiguous feed-loss. Declare
-		// the feed down immediately so the machines freeze during the reconnect
-		// backoff rather than waiting out feedDownAfter. The next delivered frame
-		// after reconnect clears it (onFrameArrival → restore + rebaseline).
+		// A dropped connection is feed loss: freeze the machines for the backoff
+		// instead of waiting out feedDownAfter. The next frame restores them.
 		if feed != nil {
 			feed.connectionDropped(time.Now())
 		}
@@ -1144,23 +989,19 @@ func (p *spatialPipeline) consumeSSEOnce(ctx context.Context, clock *frameClock)
 	}
 
 	log.Info("sse_connected", "url", cfg.SSEURL)
-	// A live connection is liveness: seed the last-frame clock so a slow-but-live
-	// stream (connected, first frame pending) is not declared down. Does not clear
-	// an active feed-down — only a real frame does (onFrameArrival).
+	// Seed the last-frame clock so a connected stream awaiting its first frame
+	// is not declared down. Only a real frame clears an active feed-down.
 	if feed != nil {
 		feed.onConnected(time.Now())
 	}
 
-	// Use a generous Scanner buffer — a frame with 50 detections is well
-	// under 16 KiB but we leave headroom for future schema expansion.
+	// 1 MiB line limit; frames are far smaller.
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		// SSE event boundary is the empty line; we are stateless across
-		// events because each event carries a single `data: ...` line in
-		// this protocol (HTTPServer.swift uses "data: <json>\n\n").
+		// Each event is a single `data: <json>` line.
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
@@ -1176,31 +1017,24 @@ func (p *spatialPipeline) consumeSSEOnce(ctx context.Context, clock *frameClock)
 	return errors.New("sse stream ended")
 }
 
-// ingestFramePayload parses one transport-delivered detections payload and
-// runs the shared frame path: frameClock.observe → processSpatialFrame. Both
-// the SSE consumer (consumeSSEOnce) and the MQTT consumer (mqtt.go) feed
-// frames EXCLUSIVELY through here, so the machines see identical observations
-// for identical payload bytes regardless of transport — the property
-// dual-transport migration is certified against. transport tags
-// the parse-failure log line only.
+// ingestFramePayload parses one detections payload and runs the shared frame
+// path. Both SSE and MQTT go through here, so identical payload bytes produce
+// identical machine input regardless of transport.
 func (p *spatialPipeline) ingestFramePayload(clock *frameClock, payload []byte, transport string) {
 	var fr frame
 	if err := json.Unmarshal(payload, &fr); err != nil {
 		p.log.Warn(transport+" parse failed", "err", err.Error())
 		return
 	}
-	// Two clocks, deliberately: arrival drives feed liveness (did a frame
-	// reach us?), while the frame's own emit timestamp drives every dwell
-	// and EMA computation (when did the camera see it?).
+	// Arrival time drives feed liveness; the frame's emit time drives dwell
+	// and EMA math.
 	arrival := time.Now()
 	if transport == transportMQTT && fr.TimestampMs > 0 {
 		age := arrival.Sub(time.UnixMilli(fr.TimestampMs))
 		plausible := age >= -maxFrameClockSkew && age <= maxFrameClockSkew
-		// Once this process has observed the detector's shared clock behaving
-		// plausibly, an arbitrarily old later timestamp is known backlog. Before
-		// that evidence exists, a wildly broken/legacy clock remains the
-		// frameClock's concern and takes its established arrival-time fallback
-		// instead of black-holing MQTT forever.
+		// Once the detector clock has looked plausible, an old timestamp is
+		// backlog and is dropped. Before that, a broken clock falls back to
+		// arrival time in frameClock rather than dropping every frame.
 		if plausible {
 			clock.mqttTimestampTrusted = true
 		}
@@ -1213,22 +1047,16 @@ func (p *spatialPipeline) ingestFramePayload(clock *frameClock, payload []byte, 
 	}
 	frameAt := clock.observe(fr, arrival)
 	p.processSpatialFrame(fr, arrival, frameAt)
-	// Frame boundary: processSpatialFrame has returned, so its deferred
-	// spatialMu unlock has run. Only now may a transition-marked frame be
-	// captured — a capture inside the frame (or inside a sink) would deadlock
-	// on spatialMu — and the capture stays memory-only: the durable write +
-	// fsync happens on the checkpoint writer goroutine, never here.
+	// spatialMu is released here, so a dirty checkpoint may be captured; a
+	// capture inside the frame would deadlock on spatialMu. The capture is
+	// memory-only; the writer goroutine does the fsync.
 	p.checkpoints.onFrameBoundary()
 }
 
-// processSpatialFrame is the single ownership boundary for zone-dependent FSM
-// access. When scene gating is enabled, its lock also covers zone publication
-// and reload resets, so dwellfsm's externally synchronized machines are never
-// reset concurrently with Update or State.
-//
-// arrival is the notifier's wall clock when the frame was delivered and feeds
-// only the feed-liveness watcher; frameAt is the frame's own emit timestamp
-// (frameClock.observe) and feeds every dwell, EMA, and evidence computation.
+// processSpatialFrame is the ownership boundary for zone-dependent FSM access.
+// With scene gating, spatialMu also covers zone publication and reload resets,
+// so the externally synchronized machines are never reset during Update.
+// arrival feeds only feed liveness; frameAt feeds everything else.
 func (p *spatialPipeline) processSpatialFrame(fr frame, arrival, frameAt time.Time) {
 	zones, feed, scene, interactionAlert := p.zones, p.feed, p.scene, p.interactionAlert
 	if scene != nil {
@@ -1239,14 +1067,11 @@ func (p *spatialPipeline) processSpatialFrame(fr frame, arrival, frameAt time.Ti
 	if z == nil {
 		return
 	}
-	// Mark liveness FIRST. If the feed was down, this triggers restore +
-	// rebaseline (Reset both machines, unfreeze) so this very frame seeds the
-	// fresh machines instead of hitting the frozen gate in onFrame.
+	// Mark liveness first: if the feed was down, this resets and unfreezes the
+	// machines so this frame seeds them.
 	if feed != nil {
 		if feed.onFrameArrival(arrival) && interactionAlert != nil {
-			// The presence machines were rebaselined after a feed outage. Discard
-			// the interaction engine's equally stale, process-local baseline and
-			// open episode before this restored frame seeds fresh observations.
+			// The interaction baseline is as stale as the machines; drop it too.
 			if scene != nil {
 				scene.discardRestoredCheckpointOnFeedGap()
 			}
@@ -1261,38 +1086,26 @@ func (p *spatialPipeline) processSpatialFrame(fr frame, arrival, frameAt time.Ti
 
 // onFrame feeds one SSE detection frame into the bike and person FSMs.
 //
-// Bike path: computes best IoZ of any motorcycle against motorcycle_zone. Off
-// feeds it directly to the authoritative machine; shadow/active feed the raw
-// legacy lane plus the classifier-backed candidate and select one authority.
-// Each machine handles EMA, hysteresis, dwell, and rate-limiting internally.
+// Bike path: best IoZ of any motorcycle against motorcycle_zone. In "off" mode
+// it goes straight to the machine; shadow/active also run the classifier-backed
+// candidate and select one authority.
 //
-// Person path: computes binary centroid-in-bufferzone indicator (0.0 or 1.0),
-// feeds it to personM.Update. The machine handles dwell + rate-limit. The
-// personM sink gates PERSON_AT_BIKE on bike presence (see makePersonSink).
+// Person path: a binary centroid-in-buffer-zone indicator for personM. The
+// PERSON_AT_BIKE alerter gates on bike presence (personalert.go).
 //
-// Interaction path: the same registered bike and in-buffer person
-// boxes feed a deterministic evidence engine. Posture remains supporting-only;
-// it cannot trigger an alert without an observable bike or cover outcome.
+// Interaction path: the same registered boxes feed the evidence engine.
+// Posture is supporting-only.
 func (p *spatialPipeline) onFrame(z *loadedZones, fr frame, frameAt time.Time) bool {
 	log, cfg := p.log, p.cfg
 	bikeM, personM := p.bikeM, p.personM
 	interactionAlert, feed, scene, asymmetricShadow := p.interactionAlert, p.feed, p.scene, p.asymmetricShadow
-	// Feed-loss guard (feedloss.go). While the camera feed is declared down, the
-	// machines are FROZEN — no Update, no transition — so a dead feed cannot decay
-	// bike presence into a false BIKE_GONE. The freeze is dropped by feedWatcher
-	// on the next frame after it Resets (rebaselines) the machines, so this gate
-	// is the last frozen state seen before rebaseline. Checked BEFORE the
-	// lightning guard: a dead feed is the broader outage. Absent a feedWatcher
-	// (tests, disabled) this is a no-op.
+	// Feed-loss guard (feedloss.go): while the feed is down the machines get no
+	// Update, so a dead feed cannot decay into a false BIKE_GONE.
 	//
-	// The isFrozen() read is lock-free and NOT atomic with the machine update below.
-	// Feed restore runs on this SSE path, while zone reload reset is serialized by
-	// sceneGate.spatialMu around this entire call. The only other cross-goroutine
-	// writer of frozen is the monitor's enterDown (checkTimeout), and enterDown
-	// never touches the Machines off their owner path: it raises the gate and
-	// resets only internally synchronized notifier alert/interaction state. A
-	// just-delivered frame may already be in flight as the gate rises; the inner
-	// paused checks prevent it from re-arming state after that reset.
+	// isFrozen() is lock-free and not atomic with the update below. The only
+	// other writer is the monitor's enterDown, which never touches the machines;
+	// a frame already in flight as the gate rises is stopped by the alerters'
+	// own paused checks.
 	if feed != nil && feed.isFrozen() {
 		if cfg.Debug {
 			log.Debug("feed_down_skip_frame", "frame_num", fr.FrameNum)
@@ -1309,11 +1122,9 @@ func (p *spatialPipeline) onFrame(z *loadedZones, fr frame, frameAt time.Time) b
 		}
 	}
 
-	// All zone-dependent state fails closed unless the detector says
-	// this frame is registered against the exact same ZoneSpec bytes. A valid
-	// small translation is applied below by mapping boxes back into reference
-	// coordinates; suspect/invalid/missing/mismatched metadata freezes and
-	// rebaselines every spatial timer and dwell machine.
+	// Zone-dependent state fails closed unless the frame is registered against
+	// the same ZoneSpec bytes. A valid registration maps boxes back into
+	// reference coordinates; anything else freezes and rebaselines.
 	registration := sceneRegistrationTransform{Scale: 1}
 	if scene != nil {
 		var allowed bool
@@ -1338,16 +1149,9 @@ func (p *spatialPipeline) onFrame(z *loadedZones, fr frame, frameAt time.Time) b
 		registeredDetections = append(registeredDetections, registered)
 	}
 
-	// Lightning guard. A frame flagged global_change (a lightning flash
-	// or exposure swing) — plus a short cooldown after it — carries garbage
-	// geometry: phantom boxes, dropped tracks, warped aspect ratios. FREEZE rather
-	// than react: hold every alert input for the disturbance so a flash cannot
-	// reset a dwell, spawn a phantom person, or drop a track into a track-drop
-	// fire. This holds state (the machines keep their pre-flash presence via their
-	// own EMA/dwell memory since we simply don't call Update); it never resets it.
-	//
-	// The interaction engine uses the same max-wins freeze. Absent global_change
-	// (old detector schema) the field is false and nothing freezes.
+	// Lightning guard: a global_change frame, plus a short cooldown, has
+	// unreliable geometry. Skip Update so the machines hold their state rather
+	// than react to it.
 	if interactionAlert != nil {
 		if fr.GlobalChange {
 			interactionAlert.freeze(frameAt)
@@ -1356,14 +1160,11 @@ func (p *spatialPipeline) onFrame(z *loadedZones, fr frame, frameAt time.Time) b
 			if cfg.Debug {
 				log.Debug("lightning_freeze_skip_frame", "frame_num", fr.FrameNum, "global_change", fr.GlobalChange)
 			}
-			// Skip machine and interaction evidence updates during bad geometry.
 			return false
 		}
 	}
 
-	// Compute best IoZ of any motorcycle (covered or uncovered) against the bike
-	// zone. The detector already applied its class-specific confidence threshold;
-	// cfg.ConfidenceMin is only an explicit, optional extra operator floor.
+	// Best IoZ of any motorcycle (covered or uncovered) against the bike zone.
 	var bestIoZ float64
 	var observedBike *interactionevidence.Object
 	var bestRawBike detection // raw-pixel twin of the best registered bike box
@@ -1390,9 +1191,8 @@ func (p *spatialPipeline) onFrame(z *loadedZones, fr frame, frameAt time.Time) b
 	if cz, ok := unionBounds(z.bikePoly, z.bufferPoly); ok {
 		clipBikeBoxes.SetCropZone(cz)
 	}
-	// Feed the description crop history: the best in-zone motorcycle, in raw
-	// camera pixels (what the recorded video contains), once it overlaps the zone
-	// as much as the presence machine's own enter threshold.
+	// Record the best in-zone motorcycle in raw camera pixels (what the
+	// recording contains) for the description crop.
 	if observedBike != nil && bestIoZ >= presence.BikeEnterThreshold {
 		zb, hasZone := zoneBounds(z.bikePoly)
 		clipBikeBoxes.Record(frameAt, bestRawBike.bbox(), zb, hasZone)
@@ -1408,16 +1208,14 @@ func (p *spatialPipeline) onFrame(z *loadedZones, fr frame, frameAt time.Time) b
 		)
 	}
 
-	// Off is the exact legacy call. Shadow and active execute the same two lanes;
-	// the runtime changes only which lane owns the sink and downstream state.
+	// Shadow and active run the same two lanes; only the authoritative lane
+	// differs.
 	if p.observationRuntime == nil {
 		bikeM.Update(bestIoZ, frameAt)
 	} else {
 		p.observationRuntime.Observe(fr, z.bikePoly, registration, bestIoZ, frameAt)
 	}
-	// The separate AsymmetricEMA experiment always compares against the raw
-	// legacy lane, even after UNKNOWN promotion, so occlusion semantics cannot
-	// contaminate the smoother experiment's baseline.
+	// The AsymmetricEMA experiment always compares against the plain IoZ lane.
 	if asymmetricShadow != nil {
 		comparisonMachine := bikeM
 		if p.observationRuntime != nil {
@@ -1426,30 +1224,19 @@ func (p *spatialPipeline) onFrame(z *loadedZones, fr frame, frameAt time.Time) b
 		asymmetricShadow.Observe(bestIoZ, frameAt, comparisonMachine)
 	}
 
-	// Snapshot the authoritative bike machine's presence NOW, on this ingest
-	// goroutine, right after its update and BEFORE personM.Update. bikeM.State()
-	// is a plain field read that must not be touched off-goroutine; the alerters'
-	// timer callbacks read these lock-free snapshots instead. It must precede
-	// personM.Update because that call can synchronously emit an ABSENT edge whose
-	// track-drop gate reads the snapshot — reading it after would gate on the
-	// previous frame's bike state.
+	// Snapshot bike presence on this goroutine (bikeM.State() is not safe off
+	// it) and before personM.Update, which can synchronously emit an ABSENT edge
+	// whose gate reads this snapshot.
 	bikePresent := bikeM.State() == dwellfsm.StatePresent
 	if interactionAlert != nil {
 		interactionAlert.observeBikePresence(bikePresent, frameAt)
 	}
 
-	// Person: binary centroid-in-buffer-zone indicator (1.0 present, 0.0 empty),
-	// fed to personM which EMA-smooths it and applies hysteresis exactly like
-	// the bike path. The time-aware EMA (personEMATimeConstant) holds the
-	// smoothed presence high across a crouching person's per-frame flicker and
-	// 1-3s detection gaps, so the machine stays PRESENT and the dwell window is
-	// not reset. The same optional extra operator floor applies here.
+	// Person: binary centroid-in-buffer-zone indicator.
 	var personIndicator float64
 	var observedPerson *interactionevidence.Object
 	var observedPersonConfidence float64
-	// lowestHW is the deepest-bent aspect ratio among in-buffer persons this
-	// frame (0 == no person in buffer). w>0 is guaranteed by the detector schema
-	// but guarded anyway so a zero-width box can never divide.
+	// lowestHW is the lowest h/w among in-buffer persons (0 == none).
 	var lowestHW float64
 	for _, d := range registeredDetections {
 		if d.ClassID != classPerson {
@@ -1473,8 +1260,6 @@ func (p *spatialPipeline) onFrame(z *loadedZones, fr frame, frameAt time.Time) b
 			}
 		}
 	}
-	// Feed person indicator. Dwell and rate-limiting handled inside personM.
-	// PERSON_AT_BIKE gate (bike must be present) is enforced in makePersonSink.
 	personM.Update(personIndicator, frameAt)
 
 	if interactionAlert != nil {
@@ -1495,23 +1280,13 @@ const (
 	reloadError                                // read/parse/revision failed; previous spec kept
 )
 
-// reloadZonesOnce performs one content-aware reload attempt against cfg.ZonesPath
-// and returns the outcome. It is the pure, testable body of the reload ticker.
+// reloadZonesOnce is one reload attempt against cfg.ZonesPath. The content
+// hash of freshly read bytes decides, not mtime, which can be coarse or
+// preserved by a copy.
 //
-// The EXACT CONTENT HASH is the authority — computed from freshly-read bytes on
-// every tick. mtime is deliberately not consulted as a gate: it can be coarse
-// (1s/2s filesystems) or preserved across a copy/restore (cp -p, backup restore),
-// either of which could hide a real geometry change behind an unchanged mtime.
-// The zone file is small and the cadence is zonesReloadInterval
-// (30s), so re-reading + hashing every tick is negligible and removes mtime as a
-// correctness dependency entirely.
-//
-//   - exact content hash unchanged → return WITHOUT storing anything: the live pointer
-//     is left exactly as-is (no swap, no allocation), so the SSE loop keeps
-//     reading the same snapshot. This is the fix for hand-edit / editor-rewrite
-//     churn — a no-op re-save can no longer perturb the live geometry.
-//   - changed bytes with a newer revision → swap in the complete ZoneSpec.
-//   - changed bytes without a newer revision → reject and retain the live spec.
+//   - unchanged bytes → no swap; the live pointer is left as-is.
+//   - changed bytes with a newer revision → swap in the new ZoneSpec.
+//   - changed bytes without a newer revision → reject, keep the live spec.
 func reloadZonesOnce(log *slog.Logger, cfg config, zones *atomic.Pointer[loadedZones]) reloadOutcome {
 	z, err := readZones(cfg.ZonesPath)
 	if err != nil {
@@ -1523,8 +1298,6 @@ func reloadZonesOnce(log *slog.Logger, cfg config, zones *atomic.Pointer[loadedZ
 		if cfg.Debug {
 			log.Debug("zones_no_content_change", "content_sha256", z.contentHash[:12])
 		}
-		// No swap: the current pointer is authoritative and unchanged. Returning
-		// here leaves zones.Load() identical for the SSE reader.
 		return reloadNoContentChange
 	}
 	if cur != nil && z.revision <= cur.revision {
@@ -1542,10 +1315,8 @@ func reloadZonesOnce(log *slog.Logger, cfg config, zones *atomic.Pointer[loadedZ
 	return reloadApplied
 }
 
-// reloadZonesForScene makes publishing a new ZoneSpec and resetting all state
-// derived from the previous spec one atomic operation relative to frame
-// processing. A nil scene preserves the standalone loader behavior used by
-// tests and configurations without scene gating.
+// reloadZonesForScene publishes a new ZoneSpec and resets state derived from
+// the old one atomically with respect to frame processing.
 func reloadZonesForScene(log *slog.Logger, cfg config, zones *atomic.Pointer[loadedZones], scene *sceneGate, now time.Time) reloadOutcome {
 	if scene == nil {
 		return reloadZonesOnce(log, cfg, zones)
@@ -1575,9 +1346,7 @@ func runZonesReloader(ctx context.Context, log *slog.Logger, cfg config, zones *
 // --- main ---
 
 func main() {
-	// -export-jsonl (rollback escape hatch): one-shot re-emission of
-	// the SQLite journal as JSONL, then exit. Registered before any long-lived
-	// setup so the escape hatch works even when the live pipeline cannot start.
+	// One-shot maintenance flags run before any long-lived setup.
 	exportJSONL := flag.Bool("export-jsonl", false,
 		"one-shot: re-emit the SQLite history journal (EVENTS_HISTORY_DB) as JSONL to EVENTS_HISTORY_PATH, then exit")
 	importLostAlerts := flag.Bool("import-lost-alerts", false,
@@ -1633,9 +1402,7 @@ func main() {
 		"debug", cfg.Debug,
 	)
 
-	// Initial zones load is required — if zones file is missing the dwell
-	// math is meaningless. Log + exit 1 and let the container
-	// restart policy back off.
+	// Zones are required; exit and let the restart policy back off.
 	z, err := readZones(cfg.ZonesPath)
 	if err != nil {
 		log.Error("initial zones load failed", "err", err.Error(), "path", cfg.ZonesPath)
@@ -1671,14 +1438,10 @@ func main() {
 		log.Info("asymmetric_ema_shadow_disabled", "reason", "not_enabled")
 	}
 
-	// Durable event history is best-effort: if the selected store cannot be
-	// opened (e.g. /data not mounted, or a failed Stage 1 import), history is
-	// disabled but the live feed and the core detector→dwellfsm→ntfy loop
-	// continue unaffected. The backend switch: "jsonl"
-	// (default) keeps today's store; "sqlite" opens events.db and, at first
-	// boot, one-shot imports the frozen JSONL log (Stage 1). store is the
-	// backend seam (historyStore): a nil interface means disabled everywhere
-	// downstream, so a concrete pointer is only assigned on success.
+	// History is best-effort: if the store cannot be opened, history is
+	// disabled and the alert loop continues. "sqlite" imports the JSONL log
+	// once on first boot. A nil store means disabled everywhere downstream, so
+	// it is assigned only on success.
 	var store historyStore
 	switch cfg.HistoryBackend {
 	case historyBackendSQLite:
@@ -1701,10 +1464,9 @@ func main() {
 		}
 	}
 
-	// Clip layer: stamps a clip range on every alert-class event and
-	// pins alert clips to /data/events via mediamtx's playback API. Range stamping
-	// always runs; pinning is best-effort and never blocks an alert push. The
-	// pinner shares the durable store so it can append the pinned-file amendment.
+	// Clip layer: stamps a clip range on every alert-class event and pins the
+	// clip via mediamtx's playback API. Pinning is best-effort and never blocks
+	// an alert push.
 	clipCfg := loadClipConfig()
 	log.Info(
 		"clip layer",
@@ -1716,10 +1478,8 @@ func main() {
 	clipBikeBoxes = newBikeBoxTracker()
 	pinner := newClipPinner(clipCfg, log, store, nil, metrics)
 
-	// Ride-out snooze: the owner-armed suppression of the departure-burst alerts,
-	// with auto-rearm on the bike's return. Constructed before the machines so the
-	// bike sink + both alerters can consult it, and exposed on the :9093 listener
-	// via POST/GET /api/snooze* (see runEventServer).
+	// Ride-out snooze: owner-armed suppression of departure alerts, cleared when
+	// the bike returns. Built before the machines so their sinks can consult it.
 	snooze := newSnoozeState(log, time.Now)
 	switch {
 	case cfg.SnoozeToken != "":
@@ -1749,11 +1509,8 @@ func main() {
 			"policy", motorcycleObservationPolicy, "classifier_config_sha256", observationRuntime.configSHA)
 	}
 
-	// Feed-loss gate (feedloss.go): freezes the bike + person machines and pauses
-	// alerts when the detector SSE stops delivering frames, so a dead feed can no
-	// longer decay bike presence into a false BIKE_GONE. Emits camera_down /
-	// camera_restored on its own stream + a rate-limited push. Wired into runSSE
-	// (frame flow + connection drops) and its own monitor goroutine (timeout).
+	// Feed-loss gate (feedloss.go): freezes the machines and pauses alerts
+	// when frames stop arriving, and emits camera_down / camera_restored.
 	feed := newFeedWatcher(log, cfg, bikeM, personM, hub, store, newFeedNtfyEmitter(cfg), time.Now)
 	scene := newSceneGate(log, z, bikeM, personM, alerter, interactionAlert, hub, store, newSceneNtfyEmitter(cfg))
 	// A feed-down edge invalidates notifier-owned wall-clock and interaction
@@ -1788,9 +1545,8 @@ func main() {
 	}
 	zonesAPI := &zoneAPI{log: log, cfg: cfg, zones: &zones, scene: scene}
 	log.Info("feed_loss_gate", "feed_down_after", cfg.FeedDownAfter.String(), "restore_push", cfg.FeedRestorePush)
-	// Safety-net stops (idempotent): the primary cancellation happens explicitly
-	// on the ctx.Done() edge below, before the drain, so no dwell/track-drop timer
-	// stays live during shutdown. These defers cover any early return path.
+	// Idempotent; the primary stop happens on ctx.Done() below. These cover
+	// early returns.
 	defer alerter.stop()
 	defer interactionAlert.stop()
 	defer pinner.Stop()
@@ -1799,10 +1555,8 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	// The history store runs on its OWN lifecycle (store.Stop), not the process
-	// ctx, so it keeps accepting amendments until we explicitly stop it AFTER the
-	// pin workers drain (below). It is therefore not part of the ctx-driven worker
-	// pool.
+	// The history store is stopped explicitly after the pin workers drain, not
+	// by ctx, so it can accept their final amendments.
 	if store != nil {
 		go store.run()
 	}
@@ -1822,11 +1576,7 @@ func main() {
 			observationRuntime: observationRuntime,
 			checkpoints:        stateCheckpoints,
 		}
-		// Transport selection (dark by default): both
-		// branches feed the identical frame path (ingestFramePayload →
-		// frameClock → processSpatialFrame); only the framing/dial layer
-		// differs. SSE remains the fallback for at least one release after
-		// the MQTT cutover.
+		// Both transports feed the same frame path (ingestFramePayload).
 		switch cfg.DetectionsTransport {
 		case transportMQTT:
 			pipeline.runMQTT(ctx, newPahoMQTTClient)
@@ -1867,10 +1617,8 @@ func main() {
 	// Stop accepting HTTP work and let active PATCH handlers finish their
 	// bounded persistence acknowledgement before the store's final drain.
 	<-eventServerDone
-	// Stop the pinner FIRST: this aborts any in-flight fetch and waits for every
-	// pin worker to finish, INCLUDING its final store.Append amendment. Only then
-	// do we stop the store, so its final synchronous drain captures that last
-	// amendment instead of racing the worker (FINDING #4).
+	// Stop the pinner before the store so the store's final drain includes
+	// each pin worker's last amendment.
 	pinner.Stop()
 	// Wait briefly for every ctx-driven producer to quiesce before closing
 	// history admission. If one misses the deadline, Stop's admission barrier

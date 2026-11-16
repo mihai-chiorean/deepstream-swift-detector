@@ -1,26 +1,13 @@
-// snooze_http.go — the /api/snooze* HTTP surface on the notifier's :9093
-// listener, mounted alongside the event feed + history routes.
-//
-// Routes:
+// snooze_http.go — the /api/snooze* routes on the event server.
 //
 //	POST /api/snooze[?duration=&token=]  arm a snooze (duration optional, ≤24h)
-//	POST /api/snooze/clear[?token=]      clear it (manual re-arm)
+//	POST /api/snooze/clear[?token=]      clear it
 //	GET  /api/snooze                     current state (no token required)
 //
-// Token: the two mutating routes require a static token (SNOOZE_TOKEN) so the
-// endpoint is not blind-open. The token rides in the query string because the
-// only writer is an ntfy Action button, whose URL is baked once at deploy —
-// ntfy http actions can set headers, but a query-string token keeps the action
-// definition and the manual dashboard toggle on one code path. This is cheap
-// hardening, NOT a real auth boundary: the notifier is reachable only via the
-// proxy on a private network, and the token merely stops a blind curl from
-// disarming the alert. GET is unauthenticated (read-only, leaks nothing an
-// attacker could not infer). See README for the tradeoff.
-//
-// Fail closed: when SNOOZE_TOKEN is empty (unset) the mutating routes return
-// 503 — an unset token must never silently leave a proxy-exposed suppression
-// endpoint open. SNOOZE_ALLOW_OPEN=1 is a dev-only opt-in to run them open,
-// logged loudly at startup.
+// The mutating routes require SNOOZE_TOKEN in the query string. This is light
+// hardening, not an auth boundary: the notifier is expected to sit behind a
+// proxy on a private network. With SNOOZE_TOKEN unset the mutating routes
+// return 503 unless SNOOZE_ALLOW_OPEN=1 (dev only, logged at startup).
 package main
 
 import (
@@ -32,24 +19,14 @@ import (
 	"time"
 )
 
-// snoozeActionHeader builds the ntfy "Actions" header value for the
-// "It's me — riding out" button attached to PERSON_AT_BIKE / INTERACTION_OBSERVED
-// pushes. Tapping it POSTs to the snooze endpoint VIA THE PROXY so it works from
-// the phone.
-//
-// ntfy action syntax (single http action):
+// snoozeActionHeader builds the ntfy "Actions" header for the ride-out button
+// on PERSON_AT_BIKE / INTERACTION_OBSERVED pushes:
 //
 //	http, <label>, <url>, method=POST, clear=true
 //
-// clear=true dismisses the notification after the tap so the owner gets visual
-// confirmation. The notifier token is NOT baked here — the URL points at the
-// proxy's action route, which injects the notifier token server-side. The only
-// secret in this public URL is a short-lived, signed TICKET (ticket=, minted
-// per-push by mintSnoozeTicket) — a reusable capability would be replayable off
-// the public ntfy topic, a ticket expires in minutes.
-//
-// baseURL is the proxy's /api/snooze/action endpoint (cfg.SnoozeActionBaseURL).
-// ticket and duration are optional. Returns "" when baseURL is empty (no button).
+// The URL targets the proxy's action route (baseURL), which adds the notifier
+// token server-side; the URL itself carries only the short-lived signed ticket.
+// ticket and duration are optional. Returns "" when baseURL is empty.
 func snoozeActionHeader(baseURL, ticket string, duration time.Duration) string {
 	if baseURL == "" {
 		return ""
@@ -70,13 +47,9 @@ func snoozeActionHeader(baseURL, ticket string, duration time.Duration) string {
 	return "http, 🏍️ It's me — riding out, " + u + ", method=POST, clear=true"
 }
 
-// snoozeHandlers wires the snoozeState + token into HTTP handlers.
-//
-// Token posture (fail closed): when token=="" the mutating routes (arm/clear)
-// return 503 — an unset token must NOT silently leave a proxy-exposed alert-
-// suppression endpoint wide open. The only way to run open is the explicit dev
-// opt-in allowOpen (SNOOZE_ALLOW_OPEN=1), which is loud at startup. GET state is
-// always available (read-only, leaks nothing).
+// snoozeHandlers wires snoozeState and the token into HTTP handlers. With an
+// empty token the mutating routes return 503 unless allowOpen is set. GET is
+// always available.
 type snoozeHandlers struct {
 	log       *slog.Logger
 	state     *snoozeState

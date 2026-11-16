@@ -90,6 +90,9 @@ RUN swift package resolve --force-resolved-versions
 
 COPY Sources ./Sources
 COPY Tests ./Tests
+# Fixtures read by the test suite.
+COPY streams.json ./
+COPY scene-zones/example.json ./scene-zones/example.json
 
 # GStreamer, GLib and DeepStream include and library paths.
 # Link with the toolchain's lld: CGStreamer's

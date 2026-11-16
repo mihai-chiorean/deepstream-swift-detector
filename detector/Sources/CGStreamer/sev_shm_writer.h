@@ -1,75 +1,42 @@
 // sev_shm_writer.h
-// Trigger-gated RAM ringbuf + per-trigger file writer (optional SHM ring).
+// Trigger-gated RAM ring buffer plus per-trigger file writer.
 //
-// Architecture:
+// Every frame is copied into a heap ring of `ringbuf_capacity` RGB frames.
+// sev_shm_writer_start_capture() opens /dev/sev-shm/sev-frames-<uuid>.bin,
+// writes the header with frame_count = 0, copies ring frames with
+// capture_ns_wall >= start_ns as preroll, and then writes live frames sampled
+// at about sample_fps (measured on frame timestamps, not the clock).
+// sev_shm_writer_finalize_capture() writes frame_count at offset 32, fsyncs,
+// closes, and returns the malloc'd path.
 //
-//   1. A plain-heap circular buffer stores the last `ringbuf_capacity` frames
-//      of 1080p RGB data.  The writer always pushes incoming frames here.
-//      No file I/O, no mmap — pure RAM.  At 75 frames × 5,961,600 B ≈ 447 MB.
+// File format (packed, little-endian):
 //
-//   2. On trigger, sev_shm_writer_start_capture():
-//        a. Opens /dev/sev-shm/sev-frames-<uuid>.bin.
-//        b. Writes the 36-byte file header (magic "WSHM", version 1, etc.)
-//           with frame_count = 0 (filled at finalize).
-//        c. Copies preroll frames where capture_ns_wall >= start_ns from the
-//           ring to the file.
-//        d. Sets a flag so subsequent push_frame calls also write sampled
-//           frames to the file at ~5 fps (configurable via SHM_RING_SAMPLE_FPS).
-//
-//   3. On sev_shm_writer_finalize_capture():
-//        a. Seeks back to byte 28 (frame_count field offset) and writes the
-//           final count.
-//        b. fsyncs and closes the file.
-//        c. Returns the absolute file path (caller must free()).
-//
-// File format:
-//
-//   struct file_header {  // 36 bytes
+//   struct file_header {            // 40 bytes
 //       char     magic[4];          // "WSHM"
 //       uint16_t version;           // 1
 //       uint16_t reserved;
 //       uint8_t  trigger_uuid[16];  // big-endian UUID bytes
-//       uint16_t width;             // 1920
-//       uint16_t height;            // 1080
+//       uint16_t width;
+//       uint16_t height;
 //       uint32_t format_fourcc;     // 'RGB ' = 0x20424752
-//       uint32_t frame_count;       // 0 mid-stream; filled at finalize
-
+//       uint32_t frame_count;       // written at finalize
+//       uint32_t reserved2;
 //   };
 //
-//   struct frame_record {  // 16 + w*h*3 bytes
+//   struct frame_record {           // 16 + w*h*3 bytes
 //       uint64_t capture_ns_wall;
-//       uint32_t payload_bytes;     // always w*h*3 = 6,220,800 for 1080p
-//       uint32_t flags;             // bit 0 = preroll; bit 1 = eof (unused here)
+//       uint32_t payload_bytes;     // w*h*3
+//       uint32_t flags;             // bit 0 = preroll, bit 1 = eof
 //       uint8_t  rgb_payload[w*h*3];
 //   };
 //
-// Sampling rate during live capture:
-//   After preroll flush, push_frame checks whether at least
-//   (1_000_000_000 / sample_fps) ns have elapsed since the last written frame.
-//   This gives ~5 fps at the default SHM_RING_SAMPLE_FPS=5.  The check uses
-//   the frame's own capture_ns_wall timestamp rather than wall-clock time so
-//   it is deterministic in unit tests.
+// Threading: push_frame / push_nv12_frame run on the GStreamer streaming
+// thread; start_capture and finalize_capture run from a Swift task. All take
+// one pthread mutex.
 //
-// Threading contract:
-//   push_frame / push_nv12_frame runs on the GStreamer streaming thread (one
-//   per pipeline).  start_capture and finalize_capture are called from a Swift
-//   actor task (TriggerEngine.fire()).  All three paths acquire the same
-//   pthread_mutex on entry.  The mutex is uncontended at 25 fps → trivially fast.
-//
-//   Rationale for mutex vs. seqlock: the spec explicitly says "no seqlock
-//   needed — per-trigger files have no concurrent access".  The mutex here
-//   guards the capture-state fields (capture_fd, frame_count, etc.) against
-//   the fire() task path.  A seqlock would be overkill.
-//
-// Error handling:
-//   All file errors are logged to stderr (ASCII-only, < 120 chars, no heap).
-//   start_capture returns -1 on failure; push_frame silently drops on error.
-//   finalize_capture returns NULL on error; caller must check.
-//
-// Lifecycle:
-//   sev_shm_writer_new() allocates and returns an opaque struct.
-//   sev_shm_writer_destroy() frees all resources.  If a capture is in
-//   progress, destroy() finalizes it first so the file is not left dangling.
+// Errors go to stderr. start_capture returns -1, finalize_capture returns NULL,
+// push_frame drops the frame. destroy() closes an in-progress capture without
+// finalizing it, leaving frame_count = 0.
 
 #pragma once
 

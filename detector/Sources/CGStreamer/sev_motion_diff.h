@@ -1,13 +1,8 @@
 // sev_motion_diff.h
-// Appsink callback installer for the motion-diff EWMA pipeline (Epic 2.2).
+// Appsink callback installer for the motion-diff EWMA branch.
 //
-// Design choice — scalar args vs struct:
-//   We use a pointer-to-const SEVMotionEvent across the C/Swift ABI.
-//   Reason: passing structs by value via @_cdecl relies on the C calling
-//   convention for the target ABI (aarch64 AAPCS64). While the struct fits
-//   in registers, pointer-to-const is unambiguous, matches the nvds_shim
-//   pattern (SEVDetection *out), and avoids any future padding surprises
-//   when fields are added.
+// Events cross into Swift as `const SEVMotionEvent *` rather than by value, so
+// the @_cdecl boundary does not depend on how the ABI passes structs.
 //
 // Threading contract:
 //   motion_new_sample runs on the GStreamer streaming thread.

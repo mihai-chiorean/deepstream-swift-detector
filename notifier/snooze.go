@@ -1,27 +1,17 @@
-// snooze.go — the "ride-out snooze": owner-initiated suppression of the
-// departure-burst alerts (PERSON_AT_BIKE → INTERACTION_OBSERVED → BIKE_GONE) that an
-// authorized ride-out produces, with auto-rearm when the bike comes home.
+// snooze.go — the ride-out snooze: owner-initiated suppression of the
+// departure alerts (PERSON_AT_BIKE, INTERACTION_OBSERVED, BIKE_GONE) that a
+// legitimate ride-out produces, since it looks identical to a theft.
 //
-// The problem: a legitimate
-// ride-out is visually indistinguishable from a theft. The rider approaches
-// (PERSON_AT_BIKE), un-tarps/mounts (INTERACTION_OBSERVED), and leaves (BIKE_GONE),
-// then re-covers on return (more of the same). Identity is out-of-band: the
-// owner taps a button on their phone that arms this snooze.
+// While snoozed, those pushes are suppressed at the ntfy boundary. The events
+// still reach the hub and history, tagged metadata["suppressed"]="snooze".
 //
-// While snoozed, the three departure-burst pushes are SUPPRESSED at the ntfy
-// boundary — but the events still flow to the hub + durable history, tagged
-// metadata["suppressed"]="snooze" so the dashboard renders them muted. Nothing
-// is dropped; only the phone push is held.
+// A snooze that saw the bike go GONE clears itself when the bike returns to
+// PRESENT. A hard timeout (default 24h, capped) is the backstop.
 //
-// Auto-rearm: a snooze that saw the bike go GONE (the ride-out actually left)
-// clears itself the moment the bike returns to PRESENT (it's home). A hard
-// timeout (default 24h, capped) is the backstop — whichever fires first.
-//
-// Concurrency: mirrors the alert-state components. Arm/Clear/State run on
-// the HTTP handler goroutine; Snoozed() and onBikeEvent() run on the SSE-ingest
-// goroutine; the hard-timeout AfterFunc runs on its own timer goroutine. A
-// single RWMutex guards every field. The timer callback captures an epoch so a
-// stale timeout (from a prior snooze that was cleared and re-armed) is a no-op.
+// Concurrency: Arm/Clear/State run on HTTP goroutines, Snoozed and onBikeEvent
+// on the ingest goroutine, and the timeout on a timer goroutine. One RWMutex
+// guards every field; the timer callback checks an epoch so a timeout from a
+// cleared snooze is a no-op.
 package main
 
 import (
@@ -239,15 +229,12 @@ func (s *snoozeState) statusLocked(now time.Time) snoozeStatus {
 }
 
 // onBikeEvent hooks the bike machine's transition stream for auto-rearm and
-// returns whether the event should be SUPPRESSED (only meaningful for GONE). It
-// runs on the SSE-ingest goroutine (from the bike sink).
+// returns whether the event should be suppressed (meaningful only for GONE).
+// Runs on the ingest goroutine.
 //
-// On GONE under an active snooze it records the departure (wentGone) AND reports
-// suppressed=true in ONE locked operation — so the BIKE_GONE suppression
-// decision and the wentGone bookkeeping can never disagree (an Arm racing
-// between a separate Snoozed() read and this call previously could suppress the
-// push while leaving wentGone unset, defeating auto-rearm). On the first PRESENT
-// after such a GONE it clears the snooze (bike home). ABSENT is a no-op.
+// On GONE under an active snooze it sets wentGone and reports suppressed in
+// one locked operation, so a concurrent Arm cannot split the two. The first
+// PRESENT after such a GONE clears the snooze. ABSENT is a no-op.
 func (s *snoozeState) onBikeEvent(e dwellfsm.Event) (suppressed bool) {
 	switch e.Kind {
 	case dwellfsm.EventGone:

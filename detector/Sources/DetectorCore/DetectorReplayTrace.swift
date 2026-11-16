@@ -89,8 +89,7 @@ public enum DetectorReplayFileIdentity {
   }
 }
 
-/// Incremental hash of exactly the bytes written through the already-open
-/// trace file descriptor. The footer is deliberately excluded.
+/// Hashes exactly the bytes written to the trace fd, excluding the footer.
 public struct DetectorReplayRecordHasher {
   private var hasher = SHA256()
 
@@ -123,9 +122,8 @@ public struct DetectorReplayOutputProgress: Sendable, Equatable {
   }
 }
 
-/// Serializes trace bytes without making the write lock the progress lock.
-/// A blocked filesystem write therefore cannot prevent the replay watchdog
-/// from observing zero progress and starting bounded pipeline teardown.
+/// The write lock is separate from the progress lock, so a blocked write
+/// cannot stop the watchdog from seeing zero progress and tearing down.
 public final class DetectorReplayOutputCoordinator: @unchecked Sendable {
   private struct WriterState {
     var recordsHasher = DetectorReplayRecordHasher()
@@ -226,9 +224,8 @@ public struct DetectorReplayInferenceConfigMaterialization: Sendable, Equatable 
   public let effectiveSHA256: String
 }
 
-/// Derives the replay nvinfer config from the canonical production config.
-/// Only artifact paths change; every inference parameter and threshold remains
-/// byte-for-byte inherited from production.
+/// Derives the replay nvinfer config from production's, changing only
+/// artifact paths.
 public enum DetectorReplayInferenceConfigMaterializer {
   public static func effectiveContent(
     from canonical: String,
@@ -313,9 +310,8 @@ public enum DetectorReplayInferenceConfigMaterializer {
   }
 }
 
-/// The nvinfer/nvtracker branch shared by production and DetectorReplay. The
-/// source and lifecycle differ, while model/tracker ordering and pool settings
-/// have one executable declaration that tests can compare in live/offline mode.
+/// The one declaration of the nvinfer/nvtracker branch, used by both
+/// production and DetectorReplay with different sources.
 public enum DeepStreamInferenceChainDescription {
   public static func build(
     sourcePrefix: String,
@@ -443,8 +439,7 @@ public enum DetectorReplayTerminalOutcome: String, Sendable, Equatable, Codable 
   case drainTimeout = "drain_timeout"
 }
 
-/// Pure no-progress watchdog state. The runtime supplies monotonic nanoseconds;
-/// wall clock never enters replay evidence.
+/// No-progress watchdog state over caller-supplied monotonic nanoseconds.
 public struct DetectorReplayProgressMonitor: Sendable, Equatable {
   private let timeoutNs: UInt64
   private var lastFrameCount: UInt64
@@ -470,8 +465,8 @@ public struct DetectorReplayProgressMonitor: Sendable, Equatable {
   }
 }
 
-/// Stateful canonical encoder. One instance belongs to exactly one fresh
-/// replay process and is called synchronously from the nvtracker pad probe.
+/// One instance per replay process, called synchronously from the nvtracker
+/// pad probe.
 public struct DetectorReplayTraceState: Sendable {
   private let expectedFrameCount: UInt64
   private var frameCount: UInt64 = 0
@@ -715,8 +710,7 @@ public enum DetectorReplayTraceEncoder {
     guard value.isFinite else {
       throw DetectorReplayError.invalidEvidence("non-finite DeepStream float")
     }
-    // Float32 is exactly representable as Double. JSONEncoder emits a decimal
-    // that round-trips through Double and back to the identical Float bit pattern.
+    // Exact: the emitted decimal round-trips to the same Float bits.
     return Double(value)
   }
 
@@ -727,9 +721,8 @@ public enum DetectorReplayTraceEncoder {
     )
   }
 
-  /// Sorting by canonical serialized bytes makes every serialized field part
-  /// of the order. Identical keys imply byte-identical records, so their
-  /// relative order cannot affect the resulting frame bytes.
+  /// Sorting by serialized bytes makes the order total: equal keys are
+  /// byte-identical records.
   private static func sortedCanonical<T: Encodable>(_ records: [T]) throws -> [T] {
     try records.map { record in
       (record: record, key: try encode(record))

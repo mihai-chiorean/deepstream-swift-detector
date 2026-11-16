@@ -157,8 +157,8 @@ func registrationBrightnessAndSmallTranslation() async throws {
 
 @Test("Translation threshold uses bounded uncertainty hysteresis")
 func translationThresholdUncertaintyHysteresis() {
-    // Exact production soak evidence: the first sample is clearly below the
-    // 6 px boundary, while the second sample's residual spans both sides.
+    // Measured samples: the first is clearly below the 6 px boundary; the
+    // second's residual spans both sides.
     #expect(SceneValidityChecker.translationEvidence(
         magnitude: hypot(-0.50, -3.70), residual: 1.49, threshold: 6
     ) == .belowThreshold)
@@ -188,8 +188,7 @@ func repeatedBoundaryEvidenceAdvancesSustainStreak() {
     #expect(progress.reason == "translation_boundary_hysteresis")
     #expect(progress.streak == 1)
 
-    // The next live soak sample was clearly below the boundary, so the one
-    // noisy result recovers immediately and clears its evidence streak.
+    // A following sample clearly below the boundary clears the streak.
     let recoveredLiveEvidence = SceneValidityChecker.translationEvidence(
         magnitude: hypot(-0.98, -4.55), residual: 1.95, threshold: 6
     )

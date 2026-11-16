@@ -33,11 +33,10 @@
 #define FRAME_FLAG_EOF     0x02u
 
 // ---------------------------------------------------------------------------
-// File header layout (36 bytes, packed)
+// File header layout (40 bytes, packed, little-endian)
 // ---------------------------------------------------------------------------
 //
-// Offsets are hard-coded below so we can seek-and-write individual fields.
-// Do NOT introduce padding — the spec requires exact layout.
+// Readers parse this layout byte for byte; finalize seeks back to frame_count.
 
 #pragma pack(push, 1)
 typedef struct {
@@ -50,15 +49,10 @@ typedef struct {
     uint32_t format_fourcc;    // offset 28: 'RGB '   (4 bytes)
     uint32_t frame_count;      // offset 32: filled at finalize (4 bytes)
     uint32_t reserved2;        // offset 36: 0        (4 bytes)
-    // Total: 4+2+2+16+2+2+4+4+4 = 40 bytes. Matches the reader
-    // (scripts/vlm_lib.py:WSHM_HEADER_FMT = "<4sHH16sHHIII").
+    // Python struct format: "<4sHH16sHHIII".
 } SEVShmFileHeader;
 #pragma pack(pop)
 
-// Compile-time layout check (C11 _Static_assert).
-// The spec says 40 bytes total (corrected 2026-04-30 — the original spec
-// comment said 36 but the field list summed to 40; reader at commit 45c0749
-// uses 40 per the field list, spec at commit 0b5a755 confirms 40).
 _Static_assert(sizeof(SEVShmFileHeader) == 40, "file header must be 40 bytes");
 
 // Byte offset of frame_count in the header (for seek-back finalize).
@@ -625,7 +619,7 @@ char* sev_shm_writer_finalize_capture(SEVShmWriter* w) {
         return NULL;
     }
 
-    // Seek to frame_count field (offset 32 in the 36-byte header) and write.
+    // Seek to frame_count (offset 32 in the 40-byte header) and write.
     if (lseek(fd, (off_t)FRAME_COUNT_OFFSET, SEEK_SET) < 0) {
         fprintf(stderr, "[shm-writer] finalize_capture: lseek failed: %s\n",
                 strerror(errno));

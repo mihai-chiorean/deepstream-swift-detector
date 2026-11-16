@@ -1,9 +1,5 @@
 // RTSPFrameReader.swift
-// Retained for StreamConfig and StreamsConfig definitions used by GStreamerFrameReader.
-//
-// The RTSPFrameReader actor (FFmpeg subprocess RTSP decode) has been removed.
-// The DeepStream pipeline in GStreamerFrameReader.swift handles RTSP decode
-// via rtspsrc + nvv4l2decoder in-pipeline.
+// Stream configuration (streams.json).
 
 internal import Foundation
 import Logging
@@ -29,8 +25,6 @@ struct StreamConfig: Codable, Sendable {
 struct StreamsConfig: Codable, Sendable {
     let streams: [StreamConfig]
 
-    /// Load and decode streams.json from the given file-system path.
-    ///
     /// When the `RTSP_URL` environment variable is set and non-empty it wins:
     /// the result is a single enabled stream named "camera1" with that URL,
     /// and streams.json is not required to exist.

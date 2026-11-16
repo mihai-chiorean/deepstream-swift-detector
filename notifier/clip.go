@@ -1,33 +1,26 @@
-// clip.go — the clip layer glue.
+// clip.go — clip range stamping and pinning.
 //
-// Events are the source of truth; clips are artifacts keyed by event ID, virtual
-// by default. This file does two things, both off the alert hot path:
+// Events are the source of truth; clips are artifacts keyed by event ID.
 //
-//  1. Range stamping (synchronous, no I/O). Every alert-class event carries a
-//     padded time range in its metadata:
+//  1. Range stamping (synchronous, no I/O). Every alert-class event carries:
 //
 //     clip.t1  = <episode PRESENT edge> − clipPadPre   (RFC3339)
 //     clip.t2  = <alert time>           + clipPadPost  (RFC3339)
 //
-//     The dashboard plays that range through the playback proxy
-//     (GET /clips/get?path=driveway&start=clip.t1&duration=clip.t2−clip.t1).
-//     The range is the source of truth for playback; the pinned file below is
-//     for retention, not playback.
+//     Playback reads that range from mediamtx
+//     (GET /get?path=<path>&start=clip.t1&duration=clip.t2−clip.t1).
 //
-//  2. Pinning (asynchronous, must NEVER block the push). On an alert, the pinner
-//     materializes the range to /data/events/<event_id>.mp4 via mediamtx's
-//     playback API (GET :9996/get?path&start&duration), validates the delivered
-//     duration against what was requested (the Frigate validate-before-trust
-//     lesson), and appends a follow-up history record carrying:
+//  2. Pinning (asynchronous, never blocks the push). The pinner saves the range
+//     to /data/events/<event_id>.mp4 via the playback API, checks the delivered
+//     duration against the request, and appends a record with the same
+//     event_id carrying:
 //
 //     clip.pinned      = "true"
 //     clip.pinned_path = /data/events/<event_id>.mp4
 //     clip.gap         = "true"   (only if delivered < 75% of requested)
 //     clip.partial     = "true"   (only if the episode was still open)
 //
-// The follow-up record reuses the same event_id so the dashboard can correlate
-// it with the alert. Pinning failures are logged, never fatal — a wedged clip
-// fetch must not delay a theft push or take down the notifier.
+// Pinning failures are logged, never fatal.
 package main
 
 import (
@@ -74,12 +67,8 @@ const (
 	// for a 30s clip; a multi-second timeout is generous headroom, and bounding
 	// it keeps a wedged fetch from leaking a goroutine.
 	clipPinTimeout = 30 * time.Second
-	// clipSettle is the margin waited past the range end (clip.t2) before
-	// fetching, so the recorder has flushed the post-roll seconds the range asks
-	// for. clip.t2 is alertTime + clipPadPost, i.e. up to clipPadPost in the
-	// future when the alert fires; without this wait the pinned file would be
-	// truncated at "now" and always flagged short. The dashboard, which streams
-	// the range live on demand, is unaffected — this only shapes the pin.
+	// clipSettle is waited past clip.t2 before fetching so the recorder has
+	// the post-roll; otherwise the pin would be truncated and flagged short.
 	clipSettle = 3 * time.Second
 	// clipMaxBytes caps the pinned-file download (defence against a runaway
 	// stream). ~390 MB/h → a padded alert clip is well under 100 MB; 512 MB is
@@ -113,7 +102,7 @@ const (
 
 // clipConfig holds the clip-layer runtime configuration. Loaded once at startup.
 type clipConfig struct {
-	// PlaybackBaseURL is the mediamtx playback API base (default the Nano-local
+	// PlaybackBaseURL is the mediamtx playback API base (default
 	// http://127.0.0.1:9996).
 	PlaybackBaseURL string
 	// Path is the mediamtx recording path name (default "driveway").
@@ -180,14 +169,9 @@ type clipPinner struct {
 	// clipSettle); tests set it to 0 to avoid a real-time wait.
 	settle time.Duration
 
-	// done is closed by Stop() so in-flight pin workers waiting for their range
-	// to be recorded abort promptly on shutdown instead of parking. wg tracks
-	// spawned workers so Stop() can wait for them to drain.
-	//
-	// mu serializes Pin's wg.Add against Stop's wg.Wait (a WaitGroup forbids a
-	// positive Add racing a Wait) and gates Pin off once stopped, so a Pin that
-	// arrives after shutdown is a clean no-op rather than a spawned worker that
-	// outlives the drain.
+	// done is closed by Stop() so workers waiting for their range abort; wg
+	// lets Stop() wait for them. mu orders Pin's wg.Add against Stop's
+	// wg.Wait and makes Pin a no-op after Stop.
 	mu      sync.Mutex
 	stopped bool
 	done    chan struct{}
@@ -243,13 +227,10 @@ func (p *clipPinner) Stop() {
 	p.wg.Wait()
 }
 
-// Pin materializes the clip range [start, start+duration] for ev to
-// /data/events/<event_id>.mp4, off the caller's goroutine. It returns
-// immediately; the fetch, duration validation, and history amendment all run in
-// a spawned goroutine so a slow or wedged mediamtx never blocks the alert push.
-//
-// start is the padded range start (clip.t1); duration is clip.t2 − clip.t1.
-// partial marks an episode that was still open at alert time (t1→now pinned).
+// Pin saves the range [start, start+duration] for ev to
+// /data/events/<event_id>.mp4 on a spawned goroutine, so a slow mediamtx never
+// blocks the alert push. start is clip.t1; duration is clip.t2 − clip.t1;
+// partial marks an episode still open at alert time.
 func (p *clipPinner) Pin(ev dwellfsm.Event, start time.Time, duration time.Duration, partial bool) {
 	if p == nil || !p.cfg.Enabled {
 		return
@@ -387,7 +368,7 @@ func (p *clipPinner) pin(ev dwellfsm.Event, start time.Time, duration time.Durat
 		return false
 	}
 
-	// Validate delivered vs requested duration (the Frigate lesson) on the TEMP
+	// Validate delivered vs requested duration on the temp
 	// file, before committing it. A zero/unreadable duration means the body is
 	// not a usable MP4 — discard rather than pin a corrupt artifact.
 	probeCtx, probeCancel := context.WithTimeout(p.ctx, clipProbeTimeout)
@@ -400,27 +381,14 @@ func (p *clipPinner) pin(ev dwellfsm.Event, start time.Time, duration time.Durat
 	}
 	gap := delivered < time.Duration(float64(duration)*clipShortFraction)
 
-	// Remux the validated temp file into the final .mp4 with +faststart so the
-	// moov (with its up-front duration) precedes mdat. mediamtx's /get delivers
-	// fragmented MP4 with no leading movie duration, which makes the browser's
-	// video.duration grow as fragments arrive; a faststart remux gives the pinned
-	// file a correct duration immediately and enables instant seek. This is a
-	// stream copy (-c copy), no re-encode — milliseconds. Validation already ran
-	// on the pre-remux temp file above, so the gap verdict is unaffected.
+	// Remux the validated temp file with +faststart so moov precedes mdat;
+	// mediamtx delivers fragmented MP4 without an up-front duration. Validation
+	// already ran on the temp file. On failure, commit the un-remuxed file.
+	// The remux gets its own bounded context derived from p.ctx, so a slow
+	// fetch does not starve it and Stop() still aborts it.
 	//
-	// On any failure (ffmpeg absent, remux error) we fall back to committing the
-	// un-remuxed temp file (which plays today) and log once — the fix degrades
-	// gracefully rather than dropping the clip.
-	//
-	// The remux gets its OWN bounded context, not the fetch ctx (already partly
-	// spent by the download): a slow-but-successful fetch must not leave ffmpeg a
-	// near-zero deadline and force a needless fallback. It still derives from
-	// p.ctx so Stop() aborts it.
-	// faststartRemuxed records whether the committed file is the faststart remux
-	// (correct up-front duration) or the un-remuxed fMP4 fallback. It is written to
-	// the amendment as clip.remuxed so the dashboard knows whether the file's own
-	// video.duration can be trusted (remuxed) or must be labelled from the range
-	// metadata (fallback fMP4 whose native duration still grows).
+	// faststartRemuxed is recorded as clip.remuxed so clients know whether the
+	// file's own duration can be trusted.
 	faststartRemuxed := false
 	remuxCtx, remuxCancel := context.WithTimeout(p.ctx, clipRemuxTimeout)
 	remuxed, remuxErr := p.faststartRemux(remuxCtx, tmpName)
@@ -470,19 +438,10 @@ func (p *clipPinner) pin(ev dwellfsm.Event, start time.Time, duration time.Durat
 // var (not a const) so tests can point it at a stub or an empty string.
 var ffmpegBin = "ffmpeg"
 
-// faststartRemux stream-copies src into a sibling temp .mp4 with
-// -movflags +faststart (moov relocated ahead of mdat, giving the file an
-// up-front duration). It returns the path of the remuxed temp file on success;
-// the caller renames it into place and removes src. On any error (ffmpeg not on
-// PATH, non-zero exit) it returns the error and leaves src untouched so the
-// caller can commit the original. No re-encode — this is a container rewrite.
-// faststartRemuxArgs is the ffmpeg argv for a pinned clip. The video is a
-// stream copy. The camera's audio arrives from MediaMTX as ISO integer PCM
-// ('ipcm', 8 kHz mono), which Apple's AVFoundation cannot open in an MP4, so
-// the iPhone app downloaded clips it could not play; it is transcoded to AAC
-// (32 kb/s, a fraction of a second for a 75 s clip). Clips without audio stay
-// video-only ("0:a?"). -movflags +faststart relocates moov. argv slice, never
-// a shell string.
+// faststartRemuxArgs is the ffmpeg argv for a pinned clip: video stream copy,
+// audio (MediaMTX delivers integer PCM, which AVFoundation cannot open in MP4)
+// transcoded to AAC, "0:a?" so video-only clips stay valid, and +faststart to
+// put moov first. An argv slice, never a shell string.
 func faststartRemuxArgs(src, out string) []string {
 	return []string{
 		"-y",
@@ -567,11 +526,8 @@ func (p *clipPinner) amendHistory(ev dwellfsm.Event, dest string, gap, partial, 
 	if v := ev.Metadata[clipMetaT2]; v != "" {
 		md[clipMetaT2] = v
 	}
-	// Carry the original's alert marker for the same reason as the clip range:
-	// a newest-record consumer must still see it — and the no-shed
-	// admission classifies THIS record, so without the marker a person/
-	// interaction pin amendment would take the routine shed path under
-	// pressure (review follow-up on #179).
+	// Carry the alert marker too: newest-record consumers need it, and the
+	// SQLite store classifies this record by it (alert-class is never shed).
 	if v := ev.Metadata["alert"]; v != "" {
 		md["alert"] = v
 	}
@@ -593,13 +549,10 @@ func (p *clipPinner) amendHistory(ev dwellfsm.Event, dest string, gap, partial, 
 	p.store.Append(amend)
 }
 
-// servePinnedClip serves a pinned clip file for GET
-// /api/events/pinned/{event_id}. The {event_id} path value is mapped to the
-// on-disk filename via the SAME safeEventFilename sanitization the pinner used,
-// so a caller passes the raw event_id and never a filesystem path — there is no
-// traversal surface (safeEventFilename collapses '/', '#', and the OS separator
-// to '_', and the result is joined under eventsDir and re-checked to be inside
-// it). Returns 405 for non-GET, 400 for an empty id, 404 for a missing file.
+// servePinnedClip serves GET /api/events/pinned/{event_id}. The id is mapped
+// through safeEventFilename, joined under eventsDir and re-checked to be inside
+// it, so callers never pass a path. 405 for non-GET, 400 for an empty id, 404
+// for a missing file.
 func servePinnedClip(eventsDir string, log *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -619,13 +572,9 @@ func servePinnedClip(eventsDir string, log *slog.Logger) http.HandlerFunc {
 			http.Error(w, "invalid event_id", http.StatusBadRequest)
 			return
 		}
-		// Open atomically with O_NOFOLLOW so a symlink leaf planted inside eventsDir
-		// cannot be followed out — and check the OPENED descriptor's mode (not a
-		// separate Lstat, which would be TOCTOU-racy). O_NONBLOCK ensures a FIFO
-		// leaf returns immediately rather than blocking the request goroutine until
-		// a writer appears; the IsRegular() check then rejects it (along with
-		// devices and directories). O_NOFOLLOW rejects a symlink leaf with ELOOP. A
-		// regular-file open ignores O_NONBLOCK, so ServeContent reads/seeks normally.
+		// O_NOFOLLOW rejects a symlink leaf, and the mode check runs on the
+		// opened descriptor (no Lstat TOCTOU). O_NONBLOCK keeps a FIFO from
+		// blocking the open; IsRegular() then rejects it.
 		f, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			http.NotFound(w, r)
@@ -647,18 +596,10 @@ func servePinnedClip(eventsDir string, log *slog.Logger) http.HandlerFunc {
 	}
 }
 
-// safeEventFilename derives a filesystem-safe <event_id>.mp4 name. Event IDs
-// contain '/' and '#' (StreamID.Key() + suffix), neither of which is safe in a
-// flat filename; both are replaced with '_'.
-//
-// The mapping is intentionally the SAME on the write side (the pinner naming the
-// file) and the read side (servePinnedClip resolving it), so a served file is
-// always the one that was pinned for that event_id. It is lossy — distinct IDs
-// like "a/b#c" and "a_b/c" collapse to the same name — but real dwellfsm IDs are
-// machine-generated StreamID.Key()+suffix tokens that never collide, and both
-// paths sharing the mapping means a collision could only ever overwrite/serve
-// within the same logical event, never escape the events dir. A reversible
-// encoding is a possible follow-up but would orphan already-pinned files.
+// safeEventFilename derives a flat <event_id>.mp4 name by replacing '/' and
+// '#' with '_'. The pinner and servePinnedClip share it, so a served file is
+// always the one pinned for that event_id. The mapping is lossy, but dwellfsm
+// IDs never collide and a collision cannot escape the events dir.
 func safeEventFilename(eventID string) string {
 	r := strings.NewReplacer("/", "_", "#", "_", string(os.PathSeparator), "_")
 	name := r.Replace(eventID)
@@ -734,12 +675,9 @@ func deliveredMP4Duration(ctx context.Context, path string) time.Duration {
 	return time.Duration(ns)
 }
 
-// parseMvhdDuration walks the ISO-BMFF box tree to find moov/mvhd and returns
-// the movie duration (duration / timescale). It is box-aware — it validates each
-// box's declared size and only descends into the moov container — so it cannot
-// be fooled by the byte sequence "mvhd" appearing inside media payload (the
-// pitfall of a naive substring scan). Returns 0 on any malformation. Split out
-// from mp4Duration so it is unit-testable (and fuzzable) without a file.
+// parseMvhdDuration walks the ISO-BMFF box tree to moov/mvhd and returns the
+// movie duration. It validates each box size and descends only into moov, so
+// "mvhd" bytes inside media payload cannot fool it. Returns 0 on malformation.
 func parseMvhdDuration(b []byte) time.Duration {
 	// The mvhd lives inside the top-level moov container.
 	moov := findBoxPayload(b, "moov")
@@ -860,9 +798,3 @@ func parseClipTime(s string) (time.Time, bool) {
 func clipStart(md map[string]string) (time.Time, bool) {
 	return parseClipTime(md[clipMetaT1])
 }
-
-// NOTE: the BIKE_GONE clip-stamp + pin logic that used to live here as a
-// separate history-tee sink (bikeGoneClipSink) now lives in bikeGonePersist
-// (main.go), folded into makeBikeSink so the ride-out snooze suppression is
-// decided exactly once per GONE and the push, hub, and durable records can never
-// disagree. See makeBikeSink / bikeGonePersist.
