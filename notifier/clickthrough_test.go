@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/mihai-chiorean/dwellfsm"
-	"github.com/mihai-chiorean/edgelink/eventfeed"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
 )
 
 // TestClickURL covers the builder's URL-shape contract: trailing-slash and

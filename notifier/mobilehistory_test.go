@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mihai-chiorean/edgelink/protocol"
 	"github.com/mihai-chiorean/swift-edge-vision/notifier/presence"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/protocol"
 )
 
 func mobileHistoryMux(api *historyV2API) *http.ServeMux {

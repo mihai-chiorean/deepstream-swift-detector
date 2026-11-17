@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/mihai-chiorean/dwellfsm"
-	"github.com/mihai-chiorean/edgelink/eventfeed"
-	"github.com/mihai-chiorean/edgelink/protocol"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/protocol"
 )
 
 // alertRecord builds an alert-class history record for the description tests.

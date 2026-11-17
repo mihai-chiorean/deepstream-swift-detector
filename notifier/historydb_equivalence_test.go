@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mihai-chiorean/edgelink/eventfeed"
-	"github.com/mihai-chiorean/edgelink/protocol"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/protocol"
 )
 
 // Switching the default backend to SQLite requires the dashboard proxy and UI to need

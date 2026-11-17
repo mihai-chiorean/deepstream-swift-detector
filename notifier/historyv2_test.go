@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mihai-chiorean/edgelink/protocol"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/protocol"
 )
 
 const historyV2TestToken = "history-v2-test-token-32-bytes-long"

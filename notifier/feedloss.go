@@ -28,7 +28,7 @@ import (
 
 	"github.com/mihai-chiorean/dwellfsm"
 	ntfysink "github.com/mihai-chiorean/dwellfsm/sinks/ntfy"
-	"github.com/mihai-chiorean/edgelink/eventfeed"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
 )
 
 const (

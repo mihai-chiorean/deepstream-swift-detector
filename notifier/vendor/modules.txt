@@ -8,14 +8,9 @@ github.com/gorilla/websocket
 # github.com/mihai-chiorean/dwellfsm v0.11.0
 ## explicit; go 1.26
 github.com/mihai-chiorean/dwellfsm
-github.com/mihai-chiorean/dwellfsm/cmd/dwellfsm/protocol
 github.com/mihai-chiorean/dwellfsm/internal/binstate
 github.com/mihai-chiorean/dwellfsm/internal/binstate/format
 github.com/mihai-chiorean/dwellfsm/sinks/ntfy
-# github.com/mihai-chiorean/edgelink v0.3.1
-## explicit; go 1.26
-github.com/mihai-chiorean/edgelink/eventfeed
-github.com/mihai-chiorean/edgelink/protocol
 # github.com/ncruces/go-sqlite3 v0.35.3
 ## explicit; go 1.25.0
 github.com/ncruces/go-sqlite3

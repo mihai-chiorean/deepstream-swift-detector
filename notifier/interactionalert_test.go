@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/mihai-chiorean/dwellfsm"
-	"github.com/mihai-chiorean/edgelink/eventfeed"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
 	"github.com/mihai-chiorean/swift-edge-vision/notifier/interaction"
 	observationclassifier "github.com/mihai-chiorean/swift-edge-vision/notifier/observation"
 )

@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/mihai-chiorean/dwellfsm"
-	"github.com/mihai-chiorean/edgelink/protocol"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/protocol"
 )
 
 // newTestStore returns a running eventStore backed by a temp JSONL file. The

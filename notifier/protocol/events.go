@@ -1,9 +1,5 @@
-// events.go — the dwellfsm-Event SSE wire shape.
-//
-// EventJSON is the stable, product-agnostic JSON shape emitted on
-// GET /api/events/stream (served by package eventfeed). It carries no
-// bike/person/fridge semantics — kind/stream_id/metadata are pure transport —
-// which is exactly why the feed is reusable across detectors and scene configs.
+// Package protocol defines the JSON shape of one dwellfsm transition on the
+// notifier's event feed (GET /api/events/stream, served by package eventfeed).
 
 package protocol
 

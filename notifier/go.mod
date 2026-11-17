@@ -5,7 +5,6 @@ go 1.26
 require (
 	github.com/eclipse/paho.mqtt.golang v1.5.1
 	github.com/mihai-chiorean/dwellfsm v0.11.0
-	github.com/mihai-chiorean/edgelink v0.3.1
 	github.com/ncruces/go-sqlite3 v0.35.3
 )
 

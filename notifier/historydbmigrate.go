@@ -13,7 +13,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/mihai-chiorean/edgelink/protocol"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/protocol"
 )
 
 // historyMigratedSuffix marks the frozen legacy log after a successful import.

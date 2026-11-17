@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mihai-chiorean/edgelink/protocol"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/protocol"
 )
 
 func TestMetricsHandler_ExportsBacklogAndOutcomes(t *testing.T) {

@@ -1,7 +1,7 @@
-// eventfeed.go — bridges dwellfsm events into the edgelink event feed.
+// eventfeed.go — bridges dwellfsm events into the event feed.
 //
 // The hub, SSE server and wire shape live in
-// github.com/mihai-chiorean/edgelink/eventfeed. This file holds the
+// github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed. This file holds the
 // per-machine stream identities and teeSink. Each Machine is built with
 // dwellfsm.WithStreamID, so the library stamps StreamID and a deterministic
 // EventID and the hub sink is a plain Hub.Publish.
@@ -9,7 +9,7 @@ package main
 
 import (
 	"github.com/mihai-chiorean/dwellfsm"
-	"github.com/mihai-chiorean/edgelink/eventfeed"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
 	"github.com/mihai-chiorean/swift-edge-vision/notifier/presence"
 )
 
@@ -39,7 +39,7 @@ func teeSink(sinks ...dwellfsm.MachineSink) dwellfsm.MachineSink {
 }
 
 // hubSink returns a MachineSink that publishes each event to the shared
-// edgelink Hub. Hub.Publish is non-blocking (drop-newest per subscriber), so
+// eventfeed Hub. Hub.Publish is non-blocking (drop-newest per subscriber), so
 // this satisfies MachineSink's non-blocking contract directly — no goroutine
 // needed. Identity (StreamID, EventID) is already stamped on the event by the
 // Machine's WithStreamID option, so this is a plain forward.

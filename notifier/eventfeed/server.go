@@ -24,7 +24,7 @@ import (
 
 	"github.com/mihai-chiorean/dwellfsm"
 
-	"github.com/mihai-chiorean/edgelink/protocol"
+	"github.com/mihai-chiorean/swift-edge-vision/notifier/protocol"
 )
 
 const (
