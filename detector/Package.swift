@@ -38,8 +38,9 @@ let package = Package(
             ]
         ),
 
-        // DetectorCore — pure Swift library: trigger logic, audit log, and
-        // shared Detection/MotionEvent types.  No GStreamer dependency.
+        // DetectorCore — pure Swift library: scene checks, watchdogs, the
+        // reconnect gate and shared Detection/MotionEvent types.  No GStreamer
+        // dependency.
         // Depended on by both the Detector executable and DetectorTests.
         .target(
             name: "DetectorCore",

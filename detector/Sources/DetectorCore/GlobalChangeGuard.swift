@@ -1,12 +1,12 @@
-// Suppresses motion triggers during whole-frame lighting changes (IR-cut
-// switching, cloud cover, headlight sweeps). While the background model adapts,
+// Flags whole-frame lighting changes (IR-cut switching, cloud cover,
+// headlight sweeps). While the background model adapts,
 // the foreground mask covers most of the frame; real motion covers a fraction.
 //
 // An episode starts when fgPixelCount / totalPixels exceeds `threshold` and ends
 // once the ratio has stayed below it for `holdDurationNs`, so one clear frame in
 // the middle of a change does not reopen the gate. During an episode
-// TriggerEngine drops motion events and DetectionBroadcaster adds
-// "global_change":true to the SSE payload; the field is absent otherwise.
+// DetectionBroadcaster adds "global_change":true to the SSE payload; the field
+// is absent otherwise.
 // Logs once at episode start and once at episode end.
 
 import Logging
@@ -59,7 +59,7 @@ public actor GlobalChangeGuard {
     }
 
     /// Call once per MotionEvent. Returns true when the event falls inside an
-    /// episode and should not trigger. Events without pixel totals never do.
+    /// episode. Events without pixel totals never do.
     @discardableResult
     public func evaluate(_ event: MotionEvent) -> Bool {
         guard event.totalPixels > 0 else { return false }

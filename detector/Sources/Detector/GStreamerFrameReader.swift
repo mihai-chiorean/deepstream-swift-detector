@@ -1,11 +1,9 @@
 // GStreamerFrameReader.swift
-// One RTSP source and decoder, teed into three branches:
+// One RTSP source and decoder, teed into two branches:
 //
 //   source (rtspsrc → depay → h264parse → nvv4l2decoder, or nvurisrcbin) → tee
 //     1. queue leaky=no         → nvstreammux → nvinfer → nvtracker → fakesink
 //     2. queue leaky=downstream → nvvideoconvert → 320×180 NV12 → appsink motion_sink
-//     3. queue leaky=downstream → nvvideoconvert → 1080p NV12 → appsink shm_sink
-//                                 (only with SHM_RING_ENABLED=1)
 //
 // C callbacks run on GStreamer streaming threads and only yield into
 // long-lived AsyncStreams (DetectionStream, MotionStream). The pipeline actor
@@ -609,7 +607,7 @@ func rtspSettleResumeSeconds() -> UInt64 {
 // MARK: - UnifiedPipelineReader
 
 /// Owns the pipeline: raw `GstElement` pointers, the retained callback boxes,
-/// and the bus-watch/reconnect loop. An outer reconnect tears down all three
+/// and the bus-watch/reconnect loop. An outer reconnect tears down both
 /// branches; nvurisrcbin reconnects its source internally.
 actor UnifiedPipelineReader {
 
@@ -624,7 +622,6 @@ actor UnifiedPipelineReader {
     private var pipeline: UnsafeMutablePointer<GstElement>?
     private var nvtrackerElement: UnsafeMutablePointer<GstElement>?
     private var motionSinkElement: UnsafeMutablePointer<GstElement>?
-    private var shmSinkElement: UnsafeMutablePointer<GstElement>?
 
     // Created once; finished only by stopReconnecting().
     private var detectionStream: DetectionStream?
@@ -639,9 +636,6 @@ actor UnifiedPipelineReader {
     private var isRunning = false
     private let logger: Logger
     private let rtspSourceConfiguration: RTSPSourceConfiguration
-
-    /// Non-nil when SHM_RING_ENABLED=1; survives reconnect cycles.
-    var shmWriter: ShmRingWriter?
 
     private var reconnectDebounce = ReconnectDebounce()
     private var settleState: RTSPSettleState = .idle
@@ -675,7 +669,7 @@ actor UnifiedPipelineReader {
     }
 
     /// Creates (or returns the existing) streams without starting the pipeline,
-    /// so consumers and the `onTeardown` hook exist before the bus loop does.
+    /// so consumers exist before the bus loop does.
     func makeStreams() -> Streams {
         let ds: DetectionStream
         if let existing = detectionStream {
@@ -706,13 +700,12 @@ actor UnifiedPipelineReader {
         )
     }
 
-    /// Starts the pipeline and its reconnect loop. `onTeardown` is set before
-    /// the loop exists. Calls `makeStreams()` if the caller has not.
+    /// Starts the pipeline and its reconnect loop. Calls `makeStreams()` if the
+    /// caller has not.
     func start(
         fpsGauge: GaugeMetric,
         reconnectsCounter: CounterMetric,
-        onCycleStart: @escaping @Sendable () -> Void,
-        onTeardown: (@Sendable () async -> Void)? = nil
+        onCycleStart: @escaping @Sendable () -> Void
     ) throws {
 
         if !gstInited {
@@ -739,35 +732,11 @@ actor UnifiedPipelineReader {
             Task { await wd.start(timeoutSeconds: FrameLoopWatchdog.motionDiffTimeoutSeconds) }
         }
 
-        if Constants.shmRingEnabled && shmWriter == nil {
-            let outputDir = Constants.shmRingOutputDir
-            let ramFrames = UInt32(max(1, Constants.shmRingRamFrames))
-            let sampleFPS = UInt32(max(1, Constants.shmRingSampleFPS))
-            shmWriter = ShmRingWriter(
-                width: 1920,
-                height: 1080,
-                ramFrames: ramFrames,
-                outputDir: outputDir,
-                sampleFPS: sampleFPS
-            )
-            if shmWriter == nil {
-                logger.error("ShmRingWriter creation failed — SHM capture disabled")
-            } else {
-                logger.info("ShmRingWriter created", metadata: [
-                    "ramFrames": "\(ramFrames)",
-                    "outputDir": "\(outputDir)",
-                    "sampleFPS": "\(sampleFPS)",
-                ])
-            }
-        }
-
-        let shmRingEnabled = Constants.shmRingEnabled
         let poolSize = envInt("MOTION_DIFF_POOL_SIZE", default: 4)
         for warning in rtspSourceConfiguration.warnings {
             logger.warning("\(warning)")
         }
         logger.info("Unified pipeline params", metadata: [
-            "SHM_RING_ENABLED":      "\(shmRingEnabled)",
             "MOTION_DIFF_POOL_SIZE": "\(poolSize)",
             "MOTION_LUMA_THRESHOLD": "\(envInt("MOTION_LUMA_THRESHOLD", default: 20))",
             "MOTION_MIN_BLOB_AREA":  "\(envInt("MOTION_MIN_BLOB_AREA", default: 500))",
@@ -816,8 +785,7 @@ actor UnifiedPipelineReader {
                         ds: ds, ms: ms,
                         fpsGauge: fpsGauge,
                         reconnectsCounter: reconnectsCounter,
-                        onCycleStart: onCycleStart,
-                        onTeardown: onTeardown
+                        onCycleStart: onCycleStart
                     )
 
                 case .error(let msg):
@@ -870,8 +838,7 @@ actor UnifiedPipelineReader {
                             ds: ds, ms: ms,
                             fpsGauge: fpsGauge,
                             reconnectsCounter: reconnectsCounter,
-                            onCycleStart: onCycleStart,
-                            onTeardown: onTeardown
+                            onCycleStart: onCycleStart
                         )
                     }
 
@@ -891,8 +858,7 @@ actor UnifiedPipelineReader {
         ms: MotionStream,
         fpsGauge: GaugeMetric,
         reconnectsCounter: CounterMetric,
-        onCycleStart: @escaping @Sendable () -> Void,
-        onTeardown: (@Sendable () async -> Void)?
+        onCycleStart: @escaping @Sendable () -> Void
     ) async {
         settleState = .rebuilding
 
@@ -903,10 +869,6 @@ actor UnifiedPipelineReader {
 
         fpsGauge.set(0)
         reconnectsCounter.inc()
-
-        if let teardown = onTeardown {
-            await teardown()
-        }
 
         let debounceDelay = reconnectDebounce.remainingDelay(now: reconnectGateNow())
         if debounceDelay > .zero {
@@ -1091,16 +1053,6 @@ actor UnifiedPipelineReader {
         self.retainedMotionBox = motionBox
         sev_motion_diff_install_callback(motionSink, motionBox)
 
-        if Constants.shmRingEnabled, let writer = shmWriter {
-            if let shmSink = gst_bin_get_by_name(bin, "shm_sink") {
-                self.shmSinkElement = shmSink
-                sev_shm_sink_install_callback(shmSink, writer.rawWriter)
-                logger.info("shm_sink callback installed")
-            } else {
-                logger.error("shm_sink element not found in pipeline — SHM capture disabled for this cycle")
-            }
-        }
-
         let stateChange = gst_element_set_state(parsed, GST_STATE_PLAYING)
         guard stateChange != GST_STATE_CHANGE_FAILURE else {
             if let rawRTPProbeHandle {
@@ -1119,10 +1071,6 @@ actor UnifiedPipelineReader {
             Unmanaged<DetectionStream>.fromOpaque(detBox).release()
             self.retainedDetectionBox = nil
             self.probeId = 0
-            if let shmSink = shmSinkElement {
-                gst_object_unref(UnsafeMutableRawPointer(shmSink))
-                self.shmSinkElement = nil
-            }
             throw GStreamerError.stateChangeFailed("PLAYING")
         }
 
@@ -1159,10 +1107,6 @@ actor UnifiedPipelineReader {
         if let sink = motionSinkElement {
             gst_object_unref(UnsafeMutableRawPointer(sink))
             self.motionSinkElement = nil
-        }
-        if let shmSink = shmSinkElement {
-            gst_object_unref(UnsafeMutableRawPointer(shmSink))
-            self.shmSinkElement = nil
         }
         if let box = retainedDetectionBox {
             Unmanaged<DetectionStream>.fromOpaque(box).release()
@@ -1249,7 +1193,7 @@ actor UnifiedPipelineReader {
 
     /// The inference queue is non-leaky: brief decoder back-pressure is
     /// preferred to dropping inference frames, and the frame watchdog covers a
-    /// real stall. The motion and SHM queues are leaky.
+    /// real stall. The motion queue is leaky.
     ///
     /// Pool properties differ per element: nvstreammux `buffer-pool-size`,
     /// nvvideoconvert `output-buffers`, nvv4l2decoder `num-extra-surfaces`.
@@ -1257,22 +1201,7 @@ actor UnifiedPipelineReader {
         let url = stream.url
         let trackerConfig = try trackerConfigPath()
         let poolSize = envInt("MOTION_DIFF_POOL_SIZE", default: 4)
-        let shmRingEnabled = Constants.shmRingEnabled
         let sourcePrefix = rtspSourceConfiguration.pipelinePrefix(url: url)
-
-        // NV12, not RGB: the VIC fails to compose RGB here, so the C shim
-        // converts to RGB in software.
-        let shmBranch: String
-        if shmRingEnabled {
-            shmBranch = """
-            t. ! queue max-size-buffers=2 leaky=downstream \
-               ! nvvideoconvert nvbuf-memory-type=0 output-buffers=\(poolSize) \
-               ! capsfilter caps=video/x-raw,format=NV12,width=1920,height=1080 \
-               ! appsink name=shm_sink emit-signals=true sync=false drop=true max-buffers=2
-            """
-        } else {
-            shmBranch = ""
-        }
 
         let inferenceBranch = try DeepStreamInferenceChainDescription.build(
             sourcePrefix: "t.",
@@ -1290,8 +1219,7 @@ actor UnifiedPipelineReader {
         t. ! queue max-size-buffers=2 leaky=downstream \
            ! nvvideoconvert nvbuf-memory-type=0 output-buffers=\(poolSize) \
            ! capsfilter caps=video/x-raw,format=NV12,width=320,height=180 \
-           ! appsink name=motion_sink emit-signals=false sync=false max-buffers=2 drop=true \
-        \(shmBranch)
+           ! appsink name=motion_sink emit-signals=false sync=false max-buffers=2 drop=true
         """
     }
 
@@ -1380,38 +1308,17 @@ struct GStreamerReader: Sendable {
         await reader.makeStreams()
     }
 
-    /// Starts the pipeline. Call after `makeStreams()` and after whatever
-    /// `onTeardown` needs exists; it runs after each reconnect teardown,
-    /// before the backoff and rebuild.
+    /// Starts the pipeline. Call after `makeStreams()`.
     func start(
         fpsGauge: GaugeMetric,
         reconnectsCounter: CounterMetric,
-        onCycleStart: @escaping @Sendable () -> Void,
-        onTeardown: (@Sendable () async -> Void)? = nil
+        onCycleStart: @escaping @Sendable () -> Void
     ) async throws {
         try await reader.start(
             fpsGauge: fpsGauge,
             reconnectsCounter: reconnectsCounter,
-            onCycleStart: onCycleStart,
-            onTeardown: onTeardown
+            onCycleStart: onCycleStart
         )
-    }
-
-    /// SHM capture callbacks for TriggerEngine, or (nil, nil) when SHM is off
-    /// or the writer could not be created.
-    func makeShmCallbacks() async -> (
-        start: (@Sendable (String, UInt64) -> Bool)?,
-        finalize: (@Sendable () -> String?)?
-    ) {
-        guard Constants.shmRingEnabled else { return (nil, nil) }
-        guard let writer = await reader.shmWriter else { return (nil, nil) }
-        let startFn: @Sendable (String, UInt64) -> Bool = { uuid, startNs in
-            writer.startCapture(triggerUUID: uuid, startNs: startNs)
-        }
-        let finalizeFn: @Sendable () -> String? = {
-            writer.finalizeCapture()
-        }
-        return (startFn, finalizeFn)
     }
 
     /// Stop the reconnect loop and finish both streams.

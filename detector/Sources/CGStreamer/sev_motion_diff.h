@@ -27,10 +27,9 @@
 
 typedef struct {
     double   t_sec;          // CLOCK_REALTIME seconds since the Unix epoch at
-                             // buffer-map time. TriggerEngine correlates this
-                             // against CLOCK_REALTIME detection stamps; the
-                             // scene-luma path receives a separate
-                             // CLOCK_MONOTONIC timestamp.
+                             // buffer-map time, comparable with CLOCK_REALTIME
+                             // detection stamps; the scene-luma path receives
+                             // a separate CLOCK_MONOTONIC timestamp.
     float    bbox_x;         // blob bounding box, top-left x (source-frame px)
     float    bbox_y;         // blob bounding box, top-left y (source-frame px)
     float    bbox_w;         // blob bounding box width  (source-frame px)

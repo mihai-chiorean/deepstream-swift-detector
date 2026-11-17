@@ -28,8 +28,7 @@ What the Swift side does with those two branches:
 - **`DetectorReplay`.** A second executable runs a recorded H.264 MP4 through
   the same nvinfer + nvtracker chain and writes a lossless JSONL trace.
 
-`TriggerEngine` (motion/detection correlation) is experimental and is not
-used for alerting. Alerting happens downstream, in the notifier.
+Alerting happens downstream, in the notifier.
 
 ## Build
 
@@ -95,7 +94,6 @@ steps.
 | `MQTT_TOPIC_PREFIX` | `sev/camera` | Topics are `<prefix>/detections`, `<prefix>/state/...` and so on. |
 | `MQTT_CLIENT_ID` | `sev-detector` | Broker session ID. Give each detector instance its own. |
 | `TRACKER_VARIANT` | `nvdcf` | `nvdcf` (`tracker_config.yml`) or `nvsort` (`tracker_config_nvsort.yml`). |
-| `MOTION_DIFF_ENABLED` | `1` | Legacy gate: when `1`, the shared-memory capture callbacks are wired into the experimental trigger engine (they only do anything with `SHM_RING_ENABLED=1`). It does not turn the 320×180 motion branch on or off; that branch, and with it scene validity, image quality and the global-change guard, always runs. |
 | `MOTION_LUMA_THRESHOLD` | `25` | Per-pixel luma delta that counts as motion. |
 | `MOTION_MIN_BLOB_AREA` | `5000` | Minimum blob area (source pixels) for a motion event. |
 | `MOTION_MAX_EVENTS_PER_SECOND` | `1` | Rate limit on motion events. |
@@ -105,7 +103,6 @@ steps.
 | `IMAGE_QUALITY_INTERVAL_SECONDS` | `15` | Cadence of the luma samples used for image-quality classification. |
 | `GLOBAL_CHANGE_THRESHOLD` / `GLOBAL_CHANGE_HOLD_MS` | built-in | Global-change guard tuning. |
 | `FRAME_WATCHDOG_TIMEOUT_SECONDS` | built-in | Exits with code 99 if no frames arrive. |
-| `SHM_RING_ENABLED` | `0` | Experimental 1080p frame ring for clip capture. Off in production. |
 | `TRACKER_EVIDENCE_MODE`, `RAW_RTP_CORRELATION_MODE`, `OVERLAY_IDENTITY_MODE` | off | Observe-only diagnostics. |
 
 Variables read by the `Detector` process can also go in
@@ -138,7 +135,7 @@ The detector listens on port 9090:
 ## Tests
 
 The Swift Testing suite (`Tests/DetectorTests`) covers `DetectorCore`: the
-scene checker, the zone types, the watchdogs and the trigger logic are plain
+scene checker, the zone types, the watchdogs and the global-change guard are plain
 Swift with no GStreamer dependency. `swift test` still builds every target in
 the package, including the `CGStreamer` C shim, so run it inside the
 DeepStream build image, with the same include flags as the release build:

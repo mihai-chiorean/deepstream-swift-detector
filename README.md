@@ -45,8 +45,6 @@ side. On the inference branch Swift only sees metadata. The motion branch hands
 Swift a short summary of each frame, plus two kinds of 320×180 luma samples
 (57,600 bytes each): one every five minutes for the scene check, and one every
 15 seconds for image-quality classification (`IMAGE_QUALITY_INTERVAL_SECONDS`).
-An optional shared-memory branch (`SHM_RING_ENABLED=1`, off by default) copies
-1920×1080 NV12 frames out of the pipeline for experimental clip capture.
 [docs/architecture.md](docs/architecture.md) covers the pipeline, threading
 model and data flow in more detail.
 
@@ -63,9 +61,7 @@ turns video into per-frame facts it can stand behind: detections, tracks, the
 scene-validity state and the lighting-change flag. The
 [Go notifier](notifier/) consumes those frames and runs the dwell and presence
 state machines that decide what reaches a phone through ntfy. It also pauses
-zone-based alerts whenever scene validity is anything other than `valid`. The
-detector still contains an older Swift trigger engine, but nothing downstream
-uses its output.
+zone-based alerts whenever scene validity is anything other than `valid`.
 
 ## Build
 

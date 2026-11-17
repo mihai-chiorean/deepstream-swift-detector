@@ -54,7 +54,7 @@ int sev_nvds_flatten(GstBuffer *buf, SEVDetection *out, int maxOut) {
             // ID. Pass it through verbatim: real tracker IDs start at 0, so
             // normalising the sentinel to 0 (the old behaviour) made the first
             // track of every process lifetime indistinguishable from
-            // "untracked" and permanently invisible to trigger correlation.
+            // "untracked" and permanently invisible to track-keyed consumers.
             out[count].trackerId  = om->object_id;
             out[count].frameNum   = fm->frame_num;
             // Object-level tracker evidence. DeepStream stores detector,

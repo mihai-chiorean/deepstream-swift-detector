@@ -1,7 +1,7 @@
 // HTTPServer.swift
 // Plain HTTP/1.1 API on port 9090: metrics, health/readiness, zone status and
-// reload, the SSE detection stream, VLM descriptions and the SHM capture
-// registry. Video is served by go2rtc, not by the detector.
+// reload, the SSE detection stream and VLM descriptions. Video is served by
+// go2rtc, not by the detector.
 
 import DetectorCore
 import Hummingbird
@@ -136,7 +136,6 @@ func buildRouter(
     state: DetectorState,
     metrics: MetricsRegistry,
     vlmClient: VLMClient,
-    shmRegistry: ShmCaptureRegistry,
     sceneZonesStore: SceneZonesStore,
     sceneValidityChecker: SceneValidityChecker,
     imageQualityMonitor: ImageQualityMonitor
@@ -361,64 +360,6 @@ func buildRouter(
         )
     }
 
-    // Live SHM capture entries, oldest first.
-    router.get("api/shm") { _, _ -> Response in
-        let entries = await shmRegistry.snapshot()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let wrapper = ShmRegistrySnapshotResponse(
-            count: entries.count,
-            entries: entries.map(ShmRegistryEntryResponse.init)
-        )
-        let data = (try? encoder.encode(wrapper)) ?? Data("{}".utf8)
-        var headers = HTTPFields()
-        headers[.contentType] = "application/json"
-        return Response(
-            status: .ok,
-            headers: headers,
-            body: ResponseBody(byteBuffer: ByteBuffer(bytes: data))
-        )
-    }
-
-    // A consumer calls this when it has finished reading a capture; the file
-    // is deleted and the entry dropped. 204 (also when the file is already
-    // gone), 400 bad UUID, 404 unknown UUID, 500 unlink failure.
-    router.delete("api/shm/:uuid") { _, context -> Response in
-        let uuidStr = (try? context.parameters.require("uuid", as: String.self)) ?? ""
-        guard let uuid = UUID(uuidString: uuidStr) else {
-            var headers = HTTPFields()
-            headers[.contentType] = "application/json"
-            return Response(
-                status: .badRequest,
-                headers: headers,
-                body: ResponseBody(byteBuffer: ByteBuffer(string: "{\"error\":\"invalid_uuid\"}"))
-            )
-        }
-        do {
-            try await shmRegistry.markDone(uuid: uuid)
-            return Response(
-                status: .noContent,
-                body: ResponseBody(byteBuffer: ByteBuffer(string: ""))
-            )
-        } catch ShmRegistryError.notFound {
-            var headers = HTTPFields()
-            headers[.contentType] = "application/json"
-            return Response(
-                status: .notFound,
-                headers: headers,
-                body: ResponseBody(byteBuffer: ByteBuffer(string: "{\"error\":\"not_found\"}"))
-            )
-        } catch {
-            var headers = HTTPFields()
-            headers[.contentType] = "application/json"
-            return Response(
-                status: .internalServerError,
-                headers: headers,
-                body: ResponseBody(byteBuffer: ByteBuffer(string: "{\"error\":\"delete_failed\"}"))
-            )
-        }
-    }
-
     return router
 }
 
@@ -429,34 +370,12 @@ private struct VLMDescriptionsResponse: Encodable {
     let descriptions: [VLMDescription]
 }
 
-// MARK: - SHM response types
-
-/// `createdNs` is a string: JSON clients that parse numbers as doubles would
-/// lose precision on 64-bit nanosecond timestamps.
-private struct ShmRegistryEntryResponse: Encodable {
-    let uuid: String
-    let path: String
-    let createdNs: UInt64
-
-    init(_ e: ShmCaptureEntry) {
-        self.uuid = e.uuid.uuidString
-        self.path = e.path
-        self.createdNs = e.createdNs
-    }
-}
-
-private struct ShmRegistrySnapshotResponse: Encodable {
-    let count: Int
-    let entries: [ShmRegistryEntryResponse]
-}
-
 // MARK: - Server entry point
 
 func startHTTPServer(
     state: DetectorState,
     metrics: MetricsRegistry,
     vlmClient: VLMClient,
-    shmRegistry: ShmCaptureRegistry,
     sceneZonesStore: SceneZonesStore,
     sceneValidityChecker: SceneValidityChecker,
     imageQualityMonitor: ImageQualityMonitor,
@@ -469,7 +388,6 @@ func startHTTPServer(
         state: state,
         metrics: metrics,
         vlmClient: vlmClient,
-        shmRegistry: shmRegistry,
         sceneZonesStore: sceneZonesStore,
         sceneValidityChecker: sceneValidityChecker,
         imageQualityMonitor: imageQualityMonitor

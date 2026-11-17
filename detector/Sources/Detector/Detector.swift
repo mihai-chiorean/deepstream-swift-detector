@@ -1,6 +1,6 @@
 // Detector.swift
 // Entry point: loads configuration, starts one pipeline reader per stream, and
-// wires its streams to the trigger engine, the scene and image-quality
+// wires its streams to the global-change guard, the scene and image-quality
 // checkers, the SSE/MQTT broadcaster, and the HTTP server on :9090.
 
 import ArgumentParser
@@ -20,13 +20,6 @@ import Synchronization
     internal import Foundation
 #endif
 
-/// Monotonic clock used for sweeper TTL math.
-private func monotonicNowNs() -> UInt64 {
-    var ts = timespec()
-    clock_gettime(CLOCK_MONOTONIC, &ts)
-    return UInt64(ts.tv_sec) * 1_000_000_000 + UInt64(ts.tv_nsec)
-}
-
 @inline(__always)
 private func redirectStdioToFile(_ path: String) {
     let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
@@ -36,26 +29,6 @@ private func redirectStdioToFile(_ path: String) {
     _ = dup2(fd, 1)
     _ = dup2(fd, 2)
     close(fd)
-}
-
-// MARK: - SHM registry sweeper config
-
-private func shmCaptureTTLNs() -> UInt64 {
-    let envSecs = ProcessInfo.processInfo.environment["SHM_CAPTURE_TTL_S"].flatMap(Double.init)
-    let secs = envSecs ?? 900.0
-    return UInt64(max(1.0, secs) * 1_000_000_000)
-}
-
-private let shmSweepIntervalSecs: Int = 30
-
-private func shmRegistrySnapshotIntervalNs() -> UInt64 {
-    let envSecs = ProcessInfo.processInfo.environment["SHM_REGISTRY_SNAPSHOT_INTERVAL_S"].flatMap(Double.init)
-    let secs = envSecs ?? 30.0
-    return UInt64(max(1.0, secs) * 1_000_000_000)
-}
-
-private func shmRegistryPath() -> String {
-    ProcessInfo.processInfo.environment["SHM_REGISTRY_PATH"] ?? "/data/spool/shm-registry.json"
 }
 
 private func imageQualityProfilePath() -> String {
@@ -225,27 +198,12 @@ struct Detector: AsyncParsableCommand {
             Task { await publisher.run() }
         }
 
-        let shmRegistry = ShmCaptureRegistry(
-            snapshotPath: shmRegistryPath(),
-            captureDir: Constants.shmRingOutputDir,
-            snapshotIntervalNs: shmRegistrySnapshotIntervalNs()
-        )
-        await shmRegistry.restoreFromDisk()
-        let reconciled = await shmRegistry.snapshot()
-        logger.info("SHM capture registry restored", metadata: [
-            "entries": "\(reconciled.count)",
-            "snapshot_path": "\(shmRegistryPath())",
-            "capture_dir": "\(Constants.shmRingOutputDir)",
-            "ttl_s": "\(shmCaptureTTLNs() / 1_000_000_000)",
-        ])
-
         let httpTask = Task {
             do {
                 try await startHTTPServer(
                     state: detectorState,
                     metrics: metrics,
                     vlmClient: vlmClient,
-                    shmRegistry: shmRegistry,
                     sceneZonesStore: sceneZonesStore,
                     sceneValidityChecker: sceneValidityChecker,
                     imageQualityMonitor: imageQualityMonitor,
@@ -258,20 +216,6 @@ struct Detector: AsyncParsableCommand {
 
         logger.info("HTTP server starting on port \(port)")
 
-        let sweeperLogger = logger
-        let sweeperTask = Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(shmSweepIntervalSecs))
-                if Task.isCancelled { break }
-                let ttlNs = shmCaptureTTLNs()
-                let nowNs = monotonicNowNs()
-                let n = await shmRegistry.sweepExpired(nowNs: nowNs, ttlNs: ttlNs)
-                if n > 0 {
-                    sweeperLogger.info("shm-registry: swept \(n) expired captures (TTL=\(ttlNs / 1_000_000_000)s)")
-                }
-            }
-        }
-
         let taskLogger = logger
         await withTaskGroup(of: Void.self) { group in
             for stream in enabledStreams {
@@ -281,8 +225,6 @@ struct Detector: AsyncParsableCommand {
                         detectorState: detectorState,
                         broadcaster: broadcaster,
                         trackFinalizer: trackFinalizer,
-                        shmRegistry: shmRegistry,
-                        sceneZonesStore: sceneZonesStore,
                         sceneValidityChecker: sceneValidityChecker,
                         imageQualityMonitor: imageQualityMonitor,
                         globalChangeGuard: globalChangeGuard,
@@ -297,8 +239,6 @@ struct Detector: AsyncParsableCommand {
             await group.waitForAll()
         }
 
-        sweeperTask.cancel()
-        await shmRegistry.flushSnapshot()
         // broadcaster.stop() already ended the frame stream. Cancel as well:
         // a publisher stuck in connect-retry backoff never sees the stream end.
         if let mqttTask {
@@ -323,8 +263,6 @@ private func runStreamDetectionLoop(
     detectorState: DetectorState,
     broadcaster: DetectionBroadcaster,
     trackFinalizer: TrackFinalizer,
-    shmRegistry: ShmCaptureRegistry,
-    sceneZonesStore: SceneZonesStore,
     sceneValidityChecker: SceneValidityChecker,
     imageQualityMonitor: ImageQualityMonitor,
     globalChangeGuard: GlobalChangeGuard,
@@ -375,53 +313,10 @@ private func runStreamDetectionLoop(
     logger.info("Starting DeepStream unified detection loop (with reconnect)")
 
     do {
-        // MOTION_DIFF_ENABLED gates only the SHM capture callbacks. The motion
-        // stream always feeds TriggerEngine, which drives GlobalChangeGuard.
-        let motionWrapper = MotionDiffReaderWrapper.makeIfEnabled(stream: stream, reader: reader)
-        var shmCaptureStart: (@Sendable (String, UInt64) -> Bool)? = nil
-        var shmCaptureFinalize: (@Sendable () -> String?)? = nil
-        if let mw = motionWrapper {
-            let shmCallbacks = await mw.makeShmCallbacks()
-            // Register each started capture for TTL cleanup.
-            if let rawStart = shmCallbacks.start {
-                let outDir = Constants.shmRingOutputDir
-                shmCaptureStart = { uuidStr, startNs in
-                    let ok = rawStart(uuidStr, startNs)
-                    if ok, let uuid = UUID(uuidString: uuidStr) {
-                        let path = "\(outDir)/sev-frames-\(uuidStr).bin"
-                        let createdNs = shmCaptureRegistryMonotonicNs()
-                        Task {
-                            await shmRegistry.register(
-                                uuid: uuid, path: path, createdNs: createdNs)
-                        }
-                    }
-                    return ok
-                }
-                shmCaptureFinalize = shmCallbacks.finalize
-                logger.info("SHM ring enabled; trigger engine wired with shmCapture callbacks + lifetime registry")
-            }
-        }
-
-        let (triggerDetections, triggerDetectionsCont) = AsyncStream<DetectionFrame>.makeStream(
-            bufferingPolicy: .bufferingNewest(16)
-        )
-        let auditLog = TriggerAuditLog(onWriteFailure: { auditWritesFailedCounter.inc() })
-        await auditLog.open()
-        await auditLog.startHeartbeat()
-
-        // Streams and engine first, then the pipeline: the teardown hook must
-        // exist before the reader's bus loop can run its first teardown.
+        // Create the streams first, then start the pipeline, so consumers
+        // exist before the bus loop can run its first teardown.
         let streams = await reader.makeStreams()
-        let triggerEngine = TriggerEngine(
-            detections: triggerDetections,
-            motion: streams.motion,
-            auditLog: auditLog,
-            shmCaptureStart: shmCaptureStart,
-            shmCaptureFinalize: shmCaptureFinalize,
-            sceneZonesStore: sceneZonesStore,
-            sceneValiditySnapshot: { await sceneValidityChecker.snapshot() },
-            globalChangeGuard: globalChangeGuard
-        )
+        let motionStream = streams.motion
         let detectionStream = streams.detections
         let sceneLumaStream = streams.sceneLuma
         let imageQualityLumaStream = streams.imageQualityLuma
@@ -434,13 +329,18 @@ private func runStreamDetectionLoop(
                     w.frameCount = 0
                     w.windowStart = ContinuousClock.now
                 }
-            },
-            onTeardown: { await triggerEngine.clearTrackState() }
+            }
         )
 
-        let triggerRunTask = Task { await triggerEngine.run() }
         await sceneValidityChecker.configureRapidRechecks {
             reader.requestSceneValiditySample()
+        }
+        // GlobalChangeGuard evaluates every motion event; it logs episode
+        // start/end itself.
+        let motionGuardTask = Task {
+            for await event in motionStream {
+                _ = await globalChangeGuard.evaluate(event)
+            }
         }
         let sceneValidityTask = Task {
             for await frame in sceneLumaStream {
@@ -484,20 +384,10 @@ private func runStreamDetectionLoop(
                 previousSnapshot = snapshot
             }
         }
-        let triggerLogTask = Task {
-            for await trig in await triggerEngine.triggers {
-                logger.info("Trigger fired", metadata: [
-                    "id": "\(trig.id)",
-                    "kind": "\(trig.kind)",
-                ])
-            }
-        }
-
         // Sole consumer of detectionStream. Reconnects do not finish the
         // stream, so this loop ends only at shutdown.
         for await frame in detectionStream {
             await detectorState.recordFrame(stream: stream.name)
-            triggerDetectionsCont.yield(frame)
 
             let detections = frame.detections
             if let rawRTPQualificationTrace {
@@ -589,16 +479,14 @@ private func runStreamDetectionLoop(
             }
         }
 
-        // Detection stream ended: signal trigger engine inputs are done.
-        triggerDetectionsCont.finish()
-        _ = await triggerRunTask.value
+        // Detection stream ended.
+        motionGuardTask.cancel()
+        _ = await motionGuardTask.value
         sceneValidityTask.cancel()
         _ = await sceneValidityTask.value
         imageQualityTask.cancel()
         _ = await imageQualityTask.value
         await sceneValidityChecker.cancelRapidRechecks()
-        triggerLogTask.cancel()
-        await auditLog.close()
     } catch {
         logger.error("Failed to start DeepStream pipeline: \(error)")
     }

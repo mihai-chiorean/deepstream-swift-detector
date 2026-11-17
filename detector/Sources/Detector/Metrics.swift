@@ -511,12 +511,6 @@ func rawRTPCorrelationFramesCounter(
     )
 }
 
-/// Non-zero means the audit log stopped writing; the first failure logs errno.
-let auditWritesFailedCounter: CounterMetric = metrics.counter(
-    "detector_audit_writes_failed_total",
-    help: "Total TriggerAuditLog write(2) failures; non-zero means the log wedged"
-)
-
 /// Compare with deepstream_frames_processed_total to see MQTT-leg loss.
 let mqttPublishedCounter: CounterMetric = metrics.counter(
     "detector_mqtt_published_total",

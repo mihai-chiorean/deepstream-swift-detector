@@ -307,6 +307,20 @@ let sceneValidityTask = Task {
 }
 ```
 
+The motion stream is consumed the same way: one task per stream hands every
+`MotionEvent` to `GlobalChangeGuard`, an actor that tracks the lighting-change
+episode and logs when it starts and ends. The detection broadcaster and the
+image-quality task read `isActive` from the same instance
+([`Detector.swift`](../detector/Sources/Detector/Detector.swift)):
+
+```swift
+let motionGuardTask = Task {
+    for await event in motionStream {
+        _ = await globalChangeGuard.evaluate(event)
+    }
+}
+```
+
 Every Swift target compiles in Swift 6 language mode, so the compiler checks
 these boundaries except where it is told not to. The two stream bridges are
 `@unchecked Sendable` because a C thread holds them. `FrameLoopWatchdog` is

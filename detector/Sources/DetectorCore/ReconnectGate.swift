@@ -22,7 +22,7 @@ import Logging
 
 // MARK: - Configuration
 
-extension Constants {
+public enum Constants {
     /// Minimum gap (s) between rebuilds of one reader. RECONNECT_DEBOUNCE_SECONDS.
     public static let reconnectDebounceSeconds: UInt64 =
         UInt64(envInt("RECONNECT_DEBOUNCE_SECONDS") ?? 5)
@@ -31,6 +31,11 @@ extension Constants {
     /// RECONNECT_LOCK_TIMEOUT_SECONDS.
     public static let reconnectLockTimeoutSeconds: UInt64 =
         UInt64(envInt("RECONNECT_LOCK_TIMEOUT_SECONDS") ?? 30)
+
+    private static func envInt(_ key: String) -> Int? {
+        guard let ptr = getenv(key) else { return nil }
+        return Int(String(cString: ptr))
+    }
 }
 
 // MARK: - ReconnectGate

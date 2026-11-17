@@ -350,10 +350,8 @@ static GstFlowReturn motion_new_sample(GstAppSink *sink, gpointer user_data) {
     //     blob; camera validity must not depend on activity, and cadence must
     //     not jump with NTP steps.
     //   t_wall_sec (CLOCK_REALTIME) — the emitted SEVMotionEvent timestamp.
-    //     TriggerEngine correlates motion events against detection stamps
-    //     taken with CLOCK_REALTIME; stamping the event with monotonic time
-    //     put it ~55 years away from every detection and silently disabled
-    //     motion-YOLO correlation.
+    //     Detection stamps are taken with CLOCK_REALTIME; stamping the event
+    //     with monotonic time would put it ~55 years away from them.
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     double t_sec = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;

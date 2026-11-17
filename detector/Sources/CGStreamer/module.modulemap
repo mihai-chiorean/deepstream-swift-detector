@@ -6,8 +6,6 @@ module CGStreamer [system] {
     header "rtp_identity_probe.h"
     header "rtp_identity_meta_adapter.h"
     header "sev_motion_diff.h"
-    header "sev_shm_writer.h"
-    header "sev_shm_sink.h"
     link "gstreamer-1.0"
     link "gstapp-1.0"
     link "gstrtp-1.0"

@@ -79,6 +79,7 @@ and GStreamer never waits on Swift.
 | `DetectionBroadcaster` | actor | SSE client continuations. It encodes each frame once and fans it out |
 | `MQTTDetectionsPublisher` | actor | The MQTT connection, reconnect backoff, and the last published retained state |
 | `ReconnectGate` | actor | A process-wide rebuild lock. A waiter queued past the timeout is released without the lock at the next `release()` |
+| motion guard task | task | `for await event in motionStream`, passing every motion event to `GlobalChangeGuard` |
 | main detection loop | task | `for await frame in detectionStream`, the sole consumer of detections |
 
 The C/Swift lifetime rule: `Unmanaged.passRetained` when the pipeline starts.
@@ -108,8 +109,9 @@ which has no lock and relies on its one owning reader not overlapping calls.
    information.
 2. **Per frame (motion branch).** C updates an EWMA background model, labels
    connected foreground blobs, and calls Swift with the largest blob and the
-   foreground pixel count. `GlobalChangeGuard` turns a mostly-foreground frame
-   into a two-second "lighting change" episode.
+   foreground pixel count. A Swift task passes each event to `GlobalChangeGuard`,
+   which turns a mostly-foreground frame into a two-second "lighting change"
+   episode.
 3. **Every 300 s (configurable), plus on-demand rechecks.** C hands Swift the
    320×180 luma plane. `SceneValidityChecker` registers the landmarks and
    updates the `valid` / `suspect` / `invalid` snapshot.
