@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/mihai-chiorean/dwellfsm"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/restartstate"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/eventfeed"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/restartstate"
 )
 
 // fakeClock is a monotonic, manually-advanced time source for semantic-time and

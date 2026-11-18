@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/interaction"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/protocol"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/interaction"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/protocol"
 )
 
 func confVerifier(evidence string, likelihood float64, p float64, escalated bool, frames []int, conf string) *interactionVerifierRequest {

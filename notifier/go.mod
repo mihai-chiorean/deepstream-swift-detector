@@ -1,4 +1,4 @@
-module github.com/mihai-chiorean/swift-edge-vision/notifier
+module github.com/mihai-chiorean/deepstream-swift-detector/notifier
 
 go 1.26
 

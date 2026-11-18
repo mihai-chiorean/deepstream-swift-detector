@@ -165,7 +165,7 @@ ENV MOTION_MAX_EVENTS_PER_SECOND=1
 EXPOSE 9090
 
 LABEL org.opencontainers.image.title="swift-edge-vision detector (JetPack 7.2.1, DeepStream 9.1)" \
-      org.opencontainers.image.source="https://github.com/mihai-chiorean/swift-edge-vision" \
+      org.opencontainers.image.source="https://github.com/mihai-chiorean/deepstream-swift-detector" \
       org.opencontainers.image.licenses="Apache-2.0" \
       sev.detector.tensorrt="${TRT_VERSION}" \
       sev.detector.deepstream="9.1" \

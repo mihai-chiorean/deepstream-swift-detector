@@ -45,11 +45,11 @@ import (
 
 	"github.com/mihai-chiorean/dwellfsm"
 	ntfysink "github.com/mihai-chiorean/dwellfsm/sinks/ntfy"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
-	interactionevidence "github.com/mihai-chiorean/swift-edge-vision/notifier/interaction"
-	observationclassifier "github.com/mihai-chiorean/swift-edge-vision/notifier/observation"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/presence"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/restartcheckpoint"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/eventfeed"
+	interactionevidence "github.com/mihai-chiorean/deepstream-swift-detector/notifier/interaction"
+	observationclassifier "github.com/mihai-chiorean/deepstream-swift-detector/notifier/observation"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/presence"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/restartcheckpoint"
 )
 
 // Class IDs from labels.txt. Both motorcycle variants feed the bike FSM.

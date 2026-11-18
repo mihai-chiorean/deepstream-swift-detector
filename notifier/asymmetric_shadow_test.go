@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/mihai-chiorean/dwellfsm"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/presence"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/eventfeed"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/presence"
 )
 
 func newBikeMachineForShadowTest(t *testing.T, sink dwellfsm.MachineSink) *dwellfsm.Machine {

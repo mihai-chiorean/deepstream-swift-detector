@@ -14,7 +14,7 @@ import (
 
 	"github.com/mihai-chiorean/dwellfsm"
 
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/protocol"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/protocol"
 )
 
 func quietLogger() *slog.Logger {

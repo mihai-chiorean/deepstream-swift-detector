@@ -7,9 +7,9 @@ import (
 	"time"
 
 	"github.com/mihai-chiorean/dwellfsm"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/interaction"
-	observationclassifier "github.com/mihai-chiorean/swift-edge-vision/notifier/observation"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/eventfeed"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/interaction"
+	observationclassifier "github.com/mihai-chiorean/deepstream-swift-detector/notifier/observation"
 )
 
 func TestInteractionDispatchCarriesVersionedEvidence(t *testing.T) {

@@ -1,4 +1,4 @@
-# swift-edge-vision
+# deepstream-swift-detector
 
 A Swift host process for a DeepStream/TensorRT edge-vision pipeline on NVIDIA
 Jetson Orin. NVIDIA's stack moves the pixels: hardware decode, TensorRT
@@ -168,6 +168,11 @@ October 2026 the detector runs on stock JetPack.
 | [`notifier/`](notifier/) | Go service that consumes detection frames and decides alerts |
 | [`deploy/`](deploy/) | Docker Compose for the relay, broker, detector and notifier, plus `.env.example` |
 | [`docs/`](docs/) | [Architecture](docs/architecture.md) and [Swift tour](docs/swift-tour.md) |
+
+## Earlier version
+
+The April 2026 proof of concept (JetPack 6, DeepStream 7.1, cross-compiled
+Swift) is tagged [`april-2026`](https://github.com/mihai-chiorean/deepstream-swift-detector/tree/april-2026).
 
 ## License
 

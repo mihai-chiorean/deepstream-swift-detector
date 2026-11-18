@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/protocol"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/protocol"
 )
 
 const historyDBSchemaV1 = `

@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/interaction"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/presence"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/interaction"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/presence"
 )
 
 type machineConfig struct {

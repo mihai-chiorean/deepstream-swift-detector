@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/mihai-chiorean/dwellfsm"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/presence"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/restartcheckpoint"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/restartstate"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/presence"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/restartcheckpoint"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/restartstate"
 )
 
 var snapshotReaderFixtureSavedAt = time.Date(2026, 9, 1, 20, 0, 2, 0, time.UTC)

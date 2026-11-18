@@ -13,10 +13,10 @@ import (
 	"time"
 
 	"github.com/mihai-chiorean/dwellfsm"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/interaction"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/restartcheckpoint"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/temporal"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/eventfeed"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/interaction"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/restartcheckpoint"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/temporal"
 )
 
 type checkpointHarness struct {

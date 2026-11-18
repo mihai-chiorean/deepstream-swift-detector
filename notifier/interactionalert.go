@@ -16,9 +16,9 @@ import (
 
 	"github.com/mihai-chiorean/dwellfsm"
 	ntfysink "github.com/mihai-chiorean/dwellfsm/sinks/ntfy"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/eventfeed"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/interaction"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/restartstate"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/eventfeed"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/interaction"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/restartstate"
 )
 
 const (

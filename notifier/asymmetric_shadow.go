@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/mihai-chiorean/dwellfsm"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/presence"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/presence"
 )
 
 const asymmetricEMAShadowSchema = "swift-edge-vision.asymmetric-ema-shadow/v1"

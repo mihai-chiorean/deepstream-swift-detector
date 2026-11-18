@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/interaction"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/presence"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/restartcheckpoint"
-	"github.com/mihai-chiorean/swift-edge-vision/notifier/restartstate"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/interaction"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/presence"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/restartcheckpoint"
+	"github.com/mihai-chiorean/deepstream-swift-detector/notifier/restartstate"
 )
 
 func TestCommittedRestartFixturesPassCheckpointStrategy(t *testing.T) {
