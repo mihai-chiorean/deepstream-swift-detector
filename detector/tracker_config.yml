@@ -16,7 +16,7 @@ TargetManagement:
   minIouDiff4NewTarget: 0.5     # IOU threshold for creating new vs existing target
   minTrackerConfidence: 0.2     # Below this, track in shadow mode
   probationAge: 3               # Frames before track is confirmed
-  maxShadowTrackingAge: 30      # Frames to predict without detection
+  maxShadowTrackingAge: 30      # 1.5 s at 20 fps — bridge pose-change detection gaps (e.g. a person bending over)
   earlyTerminationAge: 1        # Kill unconfirmed tracks early
 
 TrajectoryManagement:
@@ -55,9 +55,9 @@ VisualTracker:
   useColorNames: 1              # Color histogram features (good for vehicles)
   useHog: 0                     # HOG disabled (slower, marginal benefit)
   featureImgSizeLevel: 2        # 1-5, 2 is balanced for Jetson
-  featureFocusOffsetFactor_y: -0.2  # Focus slightly above center (better for people)
+  featureFocusOffsetFactor_y: -0.1  # milder top bias — posture-agnostic focus region
 
   # Correlation Filter
-  filterLr: 0.075               # DCF filter learning rate
+  filterLr: 0.05                # slower template adaptation — stay anchored to upright appearance through brief pose changes
   filterChannelWeightsLr: 0.1   # Channel weights learning rate
   gaussianSigma: 0.75           # Gaussian sigma for desired response

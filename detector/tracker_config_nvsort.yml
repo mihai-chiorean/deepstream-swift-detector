@@ -1,0 +1,62 @@
+%YAML:1.0
+################################################################################
+# NvSORT Tracker Configuration for DeepStream 7.1
+# Tracker type: NvSORT (Kalman + cascaded association, no visual features)
+# Library: libnvds_nvmultiobjecttracker.so (same as NvDCF; type is config-level)
+#
+# NvSORT has no VisualTracker block — it performs no pixel/feature extraction.
+# All CPU saved vs NvDCF comes from skipping useColorNames / useHog / DCF
+# correlation-filter steps entirely. Suitable for cars and people moving
+# smoothly at 20 fps on a fixed-angle camera.
+#
+# Class filtering already happens upstream at nvinfer (filter-out-class-ids in
+# the gst-launch string) — with the example 11-class label set the detector only emits 10 classes (motorcycle, garbage_bin, person, bicycle, car, fire_hydrant, truck, bus, dog, cat), all of which reach the tracker, so
+# there is no need to re-filter here.
+################################################################################
+
+BaseConfig:
+  minDetectorConfidence: 0.0    # Use nvinfer's threshold, don't filter here
+
+TargetManagement:
+  enableBboxUnClipping: 1       # Unclip bbox if near image border
+  maxTargetsPerStream: 150      # Max objects to track per stream
+
+  # Creation & Termination Policy
+  minIouDiff4NewTarget: 0.5     # IOU threshold for creating new vs existing target
+  minTrackerConfidence: 0.2     # Below this, track in shadow mode
+  probationAge: 3               # Frames before track is confirmed
+  maxShadowTrackingAge: 15      # Frames to predict without detection (was 30; halved for 20 fps — cuts stale-box lifetime from 1.5 s to 0.75 s)
+  earlyTerminationAge: 1        # Kill unconfirmed tracks early
+
+TrajectoryManagement:
+  useUniqueID: 0                # Use simple IDs (not 64-bit unique)
+
+DataAssociator:
+  dataAssociatorType: 0         # DEFAULT
+  associationMatcherType: 0     # GREEDY (faster than GLOBAL)
+  checkClassMatch: 1            # Only associate same-class objects
+
+  # Thresholds for valid association candidates
+  minMatchingScore4Overall: 0.0
+  minMatchingScore4SizeSimilarity: 0.5
+  minMatchingScore4Iou: 0.0
+
+  # NvSORT uses only IOU + size similarity — no visual similarity term.
+  # Weights must still sum correctly; visual weight is set to 0.
+  matchingScoreWeight4VisualSimilarity: 0.0
+  matchingScoreWeight4SizeSimilarity: 0.2
+  matchingScoreWeight4Iou: 0.8
+
+StateEstimator:
+  stateEstimatorType: 1         # SIMPLE (fastest on Jetson; adequate for NvSORT)
+
+  # Kalman filter noise parameters (same as NvDCF tuning — reasonable defaults)
+  processNoiseVar4Loc: 2.0
+  processNoiseVar4Size: 1.0
+  processNoiseVar4Vel: 0.1
+  measurementNoiseVar4Detector: 4.0
+  measurementNoiseVar4Tracker: 16.0
+
+# No VisualTracker block — NvSORT performs no feature extraction.
+# Adding a VisualTracker block here would re-enable pixel processing and
+# negate the CPU/nvmap savings that motivated the switch from NvDCF.

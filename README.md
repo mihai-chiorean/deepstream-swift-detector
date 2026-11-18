@@ -1,120 +1,175 @@
-# DeepStream Swift Detector
+# swift-edge-vision
 
-A Swift port of an NVIDIA DeepStream object-detection pipeline, running on a Jetson Orin Nano 8 GB. Swift orchestrates a GStreamer graph — `rtspsrc → nvv4l2decoder → nvstreammux → nvinfer → nvtracker → fakesink` — reads inference metadata off a pad probe, and serves it as a typed `AsyncStream<DetectionFrame>` into an HTTP + WebSocket surface. Pixels stay on the GPU; Swift never touches an NVMM surface.
+A Swift host process for a DeepStream/TensorRT edge-vision pipeline on NVIDIA
+Jetson Orin. NVIDIA's stack moves the pixels: hardware decode, TensorRT
+inference, the NvDCF tracker. Swift owns the control plane and the product
+logic: it builds and supervises the GStreamer graph, turns DeepStream metadata
+into typed values, checks that the camera still points where the detection
+zones assume it does, and serves the result over HTTP, Server-Sent Events and
+MQTT. It runs around the clock on a Jetson Orin Nano 8 GB watching a driveway
+camera, built in Swift 6 language mode with the official swift.org toolchain.
 
-> **Blog post with the full story:** [*The hard part of Swift on Jetson was not Swift*](https://mihaichiorean.com/blog/hard-part-of-swift-on-jetson/) — what the language layer needed from the platform underneath it (CDI spec, Swift SDK sysroot), with measurements vs the Python sibling.
->
-> **Python sibling + upstream context:** the Python version of this detector, plus broader WendyOS sample projects, live in [`wendylabsinc/samples`](https://github.com/wendylabsinc/samples) under `samples/deepstream-vision/`. This repo is a standalone extract focused on the Swift port, with full commit history preserved via `git subtree split`.
+This repository is a curated public copy of that system. It contains the Swift
+detector, the Go service that decides alerts, and a Docker Compose deployment.
+Model weights and some private pieces are not included; see
+[Not included](#not-included).
 
----
+## Architecture
 
-## What this actually is
+```mermaid
+flowchart LR
+    cam["IP camera<br/>(RTSP, H.264)"] --> relay["go2rtc relay<br/>(video only)"]
+    relay --> src
 
-- **`detector-swift/`** — the Swift detector. ~150 lines of Swift orchestrating GStreamer, plus a small C shim in `Sources/CGStreamer/nvds_shim.c` that walks DeepStream's `NvDsBatchMeta` linked lists and flattens them into POD structs Swift consumes.
-- **`detector/`** — the Python sibling, kept for head-to-head comparison. Same TensorRT engine, same custom bbox parser, same tracker — different host process.
-- **`monitor.html`** + **`monitor_proxy.py`** — a browser monitor that pulls video from `mediamtx` over WebRTC and overlays bounding boxes from the detector's WebSocket stream, synchronized via `requestVideoFrameCallback`'s `metadata.rtpTimestamp`.
-- **`docs/`** — technical reference material: benchmarks (Run 1–3 head-to-head), CPU scaling analysis, tracker and transport research, mediamtx RTSP relay config, MJPEG-decoupling notes.
-- **`gpu-stats/`**, **`vlm/`** — sidecar components (tegrastats exporter; Qwen3-VL inference server). Not required to run the detector; see upstream `wendylabsinc/samples` for their full context.
+    subgraph det["detector (one Swift process)"]
+        direction TB
+        src["rtspsrc → h264parse"] --> dec["nvv4l2decoder<br/>(one NVDEC decode)"]
+        dec --> tee{{tee}}
+        tee --> mux["nvstreammux"]
+        mux --> infer["nvinfer<br/>TensorRT YOLO"]
+        infer --> trk["nvtracker<br/>NvDCF"]
+        trk --> shim["pad probe → C shim<br/>flattens NvDsBatchMeta"]
+        tee --> conv["nvvideoconvert<br/>320×180 NV12 luma tap"]
+        conv --> motion["appsink → C motion diff<br/>(EWMA + blobs)"]
+        shim --> swift["Swift: AsyncStreams, actors<br/>scene validity · lighting guard<br/>watchdogs · reconnect · HTTP/SSE"]
+        motion -- "@_cdecl callbacks" --> swift
+    end
 
----
-
-## Test environment
-
-These caveats matter if you want to reproduce the results:
-
-- **Hardware:** Jetson Orin Nano 8 GB developer kit.
-- **JetPack:** **r36.4.4**. The DeepStream + GStreamer plugin chain is sensitive to JetPack minor versions; behavior on newer releases is not verified by this repo.
-- **DeepStream:** 7.1 (the version that ships with JetPack r36.4.4 / L4T r36.4.4).
-- **Host OS on the device:** [WendyOS](https://github.com/wendylabsinc/wendyos), a Yocto-based edge Linux distribution. WendyOS is in active development — its image builds, runtime libs, and CDI specs change between releases. If you're running on a different build than ours, expect to re-do some of the plumbing described below.
-- **Inference model:** YOLO26n FP16 compiled to a TensorRT engine with a custom bbox parser (`libnvdsparsebbox_yolo26.so`). See `detector-swift/Dockerfile` for how the parser .so is built against DeepStream 7.1 headers.
-
-### OS plumbing that wasn't turnkey
-
-Getting Swift to drive DeepStream 7.1 on JetPack r36.4.4 required two pieces of plumbing on the OS side beyond what was turnkey in the original WendyOS build we started from:
-
-- **CDI spec extensions.** Containerd on WendyOS uses a [CDI (Container Device Interface)](https://github.com/cncf-tags/container-device-interface) spec to bind-mount NVIDIA runtime libraries into containers at task start. The stock CDI spec did not bind-mount everything DeepStream 7.1 needs (`libnvv4l2.so`, `libv4l2_nvvideocodec.so`, `libtegrav4l2.so`, the full gst-plugins-bad chain, and several device nodes for NVDEC). We extended the CDI spec — and added a post-processing script to patch environment variables like `LIBV4L2_PLUGIN_DIR` that `nvidia-ctk` silently drops from CSV input — so that a minimal `ubuntu:24.04`-based container can inherit a working NVDEC + nvinfer + NvDCF pipeline at runtime. See `detector-swift/ARCHITECTURE.md` for the concrete list of bind-mounts.
-- **A more complete Swift cross-compile SDK.** WendyOS ships a Swift SDK for aarch64, but DeepStream's C headers (`nvdsmeta.h`, `nvll_osd_struct.h`, etc.) and linker stubs for the DeepStream libs were missing. We extended the Yocto `deepstream-7.1` recipe to copy those headers into the SDK's `/usr/include/` and put linker-only stub `.so` files at `/usr/lib/`, then rebuilt the SDK image. The recipe change itself lives upstream in [`wendylabsinc/meta-wendyos-jetson`](https://github.com/wendylabsinc/meta-wendyos-jetson).
-
-The point: if you're coming from a vanilla JetPack install or a different container runtime, the pipeline itself is standard DeepStream 7.1 — but expect to do equivalent plumbing to make everything reachable from inside your container and from a Swift cross-compile toolchain.
-
----
-
-## Running it
-
-### Prerequisites
-
-- Jetson Orin Nano (or similar) running JetPack r36.4.4 with DeepStream 7.1 installed.
-- A 1080p RTSP camera. The detector is currently configured for a single stream; multi-stream support is an open item (see the blog post's footer).
-- Swift 6.2+ toolchain for cross-compilation on your build host (x86_64 Linux recommended).
-
-### Build
-
-The Dockerfile in `detector-swift/` builds an aarch64 container image from a pre-compiled Swift binary:
-
-```bash
-cd detector-swift
-source ~/.local/share/swiftly/env.sh     # or however you have Swift on PATH
-swift build --swift-sdk <your-aarch64-sdk> -c release
-docker buildx build --platform linux/arm64 -t detector-swift:latest .
+    swift -- "detections (MQTT)" --> broker["mosquitto"]
+    broker --> notifier["Go notifier<br/>(dwell state machines)"]
+    notifier --> ntfy["ntfy push"]
 ```
 
-### Deploy
+In the default configuration, full-resolution frames never leave the NVIDIA
+side. On the inference branch Swift only sees metadata. The motion branch hands
+Swift a short summary of each frame, plus two kinds of 320×180 luma samples
+(57,600 bytes each): one every five minutes for the scene check, and one every
+15 seconds for image-quality classification (`IMAGE_QUALITY_INTERVAL_SECONDS`).
+[docs/architecture.md](docs/architecture.md) covers the pipeline, threading
+model and data flow in more detail.
 
-The `wendy.json` descriptors in `detector-swift/`, `detector/`, `gpu-stats/`, and `vlm/` are for the Wendy CLI (the deploy tool that ships with WendyOS). A typical deploy is:
+## What the Swift does
 
-```bash
-WENDY_AGENT=<device-ip> wendy run -y --detach
-```
+Start with [docs/swift-tour.md](docs/swift-tour.md). It walks through the C
+interop, the `@_cdecl` callbacks and their lifetimes, bounded `AsyncStream`s,
+actor and `Sendable` boundaries, scene registration and replay.
 
-If you're not on WendyOS, the container images are standard OCI and can be run via `ctr`, `nerdctl`, or `docker` directly — you'll need to supply the CDI spec (or mount the NVIDIA libs manually) and set `oom_score_adj` / memory cgroup caps by hand. See `OPERATIONS.md` for the adaptation notes.
+### What Swift does not do
 
-### Configure
+To be clear about the split: Swift does not decide when to alert. The detector
+turns video into per-frame facts it can stand behind: detections, tracks, the
+scene-validity state and the lighting-change flag. The
+[Go notifier](notifier/) consumes those frames and runs the dwell and presence
+state machines that decide what reaches a phone through ntfy. It also pauses
+zone-based alerts whenever scene validity is anything other than `valid`.
 
-Edit `detector-swift/streams.json`:
+## Build
 
-```json
-{
-  "streams": [
-    {
-      "name": "camera1",
-      "url": "rtsp://<your-camera>/stream",
-      "enabled": true
-    }
-  ]
-}
-```
+The detector builds natively on arm64, inside NVIDIA's DeepStream 9.1 image,
+with the official swift.org toolchain. There is no cross-compilation and no
+custom Swift SDK. The headers the C shim compiles against are the ones it runs
+against. See [`detector/Dockerfile.jp721`](detector/Dockerfile.jp721).
 
-If you want to use the `mediamtx` RTSP relay (recommended for single-session cameras), point the detector at `rtsp://<host>:8554/<path>` and configure mediamtx per `docs/rtsp-relay.md`.
+- The build stage is `FROM nvcr.io/nvidia/deepstream:9.1-samples-multiarch`,
+  pinned by digest.
+- It uses the swift.org Swift 6.2.3 tarball for Ubuntu 24.04 aarch64. The build
+  fails unless the GPG signature verifies against the swift.org 6.x release
+  key **and** the tarball matches a pinned SHA-256.
+- The compile command is
+  `swift build -c release --static-swift-stdlib -Xswiftc -use-ld=lld`, plus
+  plain `-Xcc -I` / `-Xlinker -L` flags for the GStreamer, GLib and DeepStream
+  include and library directories.
+- The runtime stage is the same DeepStream image plus the binaries, so no Swift
+  runtime is installed.
 
-### Observe
+Build on any arm64 Linux host with Docker and buildx. A Jetson works, and so
+does an arm64 server.
 
-- **Detector metrics** (Prometheus): `http://<device>:9090/metrics` — `deepstream_fps`, `deepstream_reconnects_total`, `deepstream_frames_processed_total`, latency histograms.
-- **Detection stream** (WebSocket): `ws://<device>:9090/detections`.
-- **Browser monitor:** `monitor_proxy.py` serves `monitor.html` with a same-origin proxy to the detector and the mediamtx WebRTC endpoint. Run it from a LAN host that can reach both the device and the browser.
+The pure-Swift parts (`DetectorCore`, including `SceneValidityChecker`, the
+zone types and the watchdogs) have no GStreamer dependency. The Swift Testing
+suite only exercises `DetectorCore`, but `swift test` builds every target in
+the package, including the C shim, so the tests run inside the DeepStream build
+image. See [`detector/README.md`](detector/README.md#tests) for the command.
 
----
+## Numbers
 
-## What's documented in `docs/`
+In April 2026 I compared this Swift host with a Python/pyds host running the
+same DeepStream graph on JetPack 6 / DeepStream 7.1: same camera, same TensorRT
+engine, same tracker, same pad-probe location, both at about 21 fps. Process
+CPU for the Swift host was **about 26.6% of one core**, against **about 52.1%**
+for Python. Both figures are 5-minute steady-state means, and two independent
+samples reproduced the roughly 1.9x ratio. The gap appears to come from the
+metadata path: fixed-size structs through a C shim against pyds walking the
+same metadata under the GIL.
 
-The blog post covers the *what* and *why*. The `docs/` directory covers the *how* and the supporting measurements:
+That is one workload, one stream and one graph, measured in April. It has not
+been re-run on JetPack 7.2.1 / DeepStream 9.1. The full write-up is in
+[The hard part of Swift on Jetson was not Swift](https://mihaichiorean.com/blog/hard-part-of-swift-on-jetson/).
 
-- **`docs/benchmark-python-vs-swift.md`** — head-to-head Run 1 / Run 2 / Run 3 report. Run 2 is SUPERSEDED; the Caveats section is required reading before citing any number.
-- **`docs/cpu-scaling-research.md`** — where CPU goes element-by-element, plus the unmeasured multi-stream experiment design (GIL-bound pyds probe vs Swift C-shim).
-- **`docs/tracker-and-transport-research.md`** — NvDCF tuning knobs, class filter location (it's on `nvinfer`, not `nvtracker`, in DS 7.1), NvSORT comparison, and the SEI-vs-DataChannel-vs-WebSocket-rtpTimestamp analysis.
-- **`docs/mjpeg-contention-measurement.md`**, **`docs/mjpeg-decoupling-design.md`** — the Stage 1 → Stage 2 decision trail.
-- **`docs/rtsp-relay.md`** — mediamtx as RTSP relay. Necessary if your camera is single-session (most prosumer IP cameras are).
-- **`docs/benchmark-data/`** — raw CSVs from the measurement runs.
-- **`docs/dockerfile-nvparser-stage-example.txt`** — fragment for building `libnvdsparsebbox_yolo26.so` against DS 7.1.
+## Quick start
 
----
+See [`deploy/README.md`](deploy/README.md). In short:
 
-## Status + caveats
+1. Use a Jetson Orin on JetPack 7.2.1 with Docker and the NVIDIA container
+   toolkit.
+2. Copy `deploy/.env.example` to `deploy/.env` and set `RTSP_URL` to your
+   camera stream, for example `rtsp://camera.example:554/stream1`. No camera
+   URL is hardcoded anywhere.
+3. Bring your own model. You need a YOLO26-style end-to-end ONNX: one output
+   tensor of shape `[1, 300, 6]` (`x1, y1, x2, y2, confidence, class_id`), with
+   classes matching [`detector/labels.txt`](detector/labels.txt). The TensorRT
+   engine is built on the device, inside the detector image, with the
+   TensorRT version that will load it.
+4. Run `cd deploy && docker compose up -d` (or
+   `docker compose -f deploy/compose.yaml up -d` from the repository root).
+   Then check `/healthz` and the SSE stream on the detector's port.
 
-- **Current operational baseline:** ~21 FPS end-to-end, 26.6 % of one CPU core, stable RSS, `nvmap` flat at 421,520 kB, 26 h uninterrupted at the time of the blog post.
-- **Not verified on:** JetPack releases newer than r36.4.4; GPUs other than Orin Nano 8 GB; WendyOS builds other than the one this work was done on.
-- **Known to break on:** camera WiFi links with >500 ms RTT (the RTSP pull drops EOS and the detector recovers via its bus-watch reconnect loop; this was a real bug we fixed mid-flight).
-- **Open items** (see the blog post footer): multi-stream scaling curve, NvSORT tracker swap, a proper stress-harness reliability audit.
+## Status
 
-## License + attribution
+- The detector has been in daily use on one camera since early 2026.
+- It has run on stock JetPack 7.2.1 (L4T r39.2.1, CUDA 13.2) with DeepStream
+  9.1 since 2026-10-18. Moving from DeepStream 7.1 needed one Swift change, a
+  hardcoded tracker library path, and the C shim compiled unchanged against the
+  new headers.
+- The published Dockerfile pins Swift 6.2.3 and uses SwiftPM's defaults.
+  Swift 6.4.2 is being evaluated separately. That work replaces `@_cdecl`
+  with the official `@c` attribute (SE-0495).
+- **Open item from the 6.4.2 experiment.** With SwiftPM's new default build
+  system (Swift Build) and this project's build flags (static stdlib, lld, C
+  targets compiled against headers inside a vendor image), both binaries
+  compiled and linked, but `Detector` crashed at startup. The same code built
+  with `--build-system native` worked. The root cause is not yet known. Given
+  how unusual this setup is, the fault may be in our flags rather than in
+  Swift Build. Until a reduced repro exists this is an observation, not a bug
+  report.
 
-Originally developed inside [`wendylabsinc/samples`](https://github.com/wendylabsinc/samples). This standalone extract preserves the full commit history via `git subtree split`. The `pre-cleanup-20260420` tag on this repo points to the last commit before author-private docs were removed from the history; useful only as a recovery anchor, not as a reference for reading the code.
+Earlier versions ran on a different Jetson OS with a custom Swift SDK. Since
+October 2026 the detector runs on stock JetPack.
+
+## Not included
+
+- **Model weights.** Bring your own YOLO26-style end-to-end ONNX matching
+  `labels.txt`. The model used in production was trained on private footage of
+  a private property.
+- **The iPhone app.** It is a SwiftUI client for reviewing alerts, playing
+  clips and editing zones. It is not ready to publish yet and will follow later.
+- **The clip and recording layer** and the **VLM description service**. Both
+  are separate services in the private deployment, with their own hardware and
+  privacy assumptions.
+- **Real zone polygons and landmark templates.** They describe a real property.
+  The zone-spec format is documented by the code in
+  [`SceneZones.swift`](detector/Sources/DetectorCore/SceneZones.swift).
+
+## Repository layout
+
+| Path | Contents |
+|------|----------|
+| [`detector/`](detector/) | Swift package: the `Detector` and `DetectorReplay` executables, the `DetectorCore` library, the `CGStreamer` C shims, the YOLO26 bbox parser, and the image Dockerfile |
+| [`notifier/`](notifier/) | Go service that consumes detection frames and decides alerts |
+| [`deploy/`](deploy/) | Docker Compose for the relay, broker, detector and notifier, plus `.env.example` |
+| [`docs/`](docs/) | [Architecture](docs/architecture.md) and [Swift tour](docs/swift-tour.md) |
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE). Any vendored or NVIDIA-sample-derived
+files keep their upstream notices.

@@ -1,0 +1,28 @@
+# go2rtc relay: the ONLY client of the camera.
+#
+# Many consumer cameras accept one or two RTSP sessions at most, and some drop
+# every session when a new one arrives. The relay holds the single camera
+# session and fans it out to the detector and to any viewer.
+#
+# ${RTSP_URL} is expanded by go2rtc itself from the container environment
+# (compose passes it through from .env), so the camera credentials never appear
+# in this file or in an image.
+api:
+  listen: ":1984"
+
+rtsp:
+  listen: ":8554"
+
+streams:
+  camera:
+    # transport=tcp   RTP over the RTSP TCP connection. Over Wi-Fi, UDP loses
+    #                 packets and smears H.264 frames.
+    # timeout=30      reconnect when the camera goes silent for 30 s.
+    # backchannel=0   don't negotiate the camera's two-way-audio backchannel.
+    #                 Several cameras misbehave when a client requests it.
+    - "${RTSP_URL}#transport=tcp#timeout=30#backchannel=0"
+
+log:
+  level: info
+  format: text
+  output: stdout

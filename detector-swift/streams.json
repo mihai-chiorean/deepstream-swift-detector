@@ -1,9 +1,0 @@
-{
-  "streams": [
-    {
-      "name": "camera1",
-      "url": "rtsp://10.42.0.2:8554/relayed",
-      "enabled": true
-    }
-  ]
-}
