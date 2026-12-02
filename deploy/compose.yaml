@@ -36,8 +36,8 @@ services:
     volumes:
       - ./go2rtc/go2rtc.yaml:/config/go2rtc.yaml:ro
     ports:
-      - "${PUBLISH_ADDR:-127.0.0.1}:1984:1984"   # web UI + API
-      - "${PUBLISH_ADDR:-127.0.0.1}:8554:8554"   # RTSP restream, for viewers
+      - "${PUBLISH_ADDR:-127.0.0.1}:${GO2RTC_API_PORT:-1984}:1984"   # web UI + API
+      - "${PUBLISH_ADDR:-127.0.0.1}:${GO2RTC_RTSP_PORT:-8554}:8554"   # RTSP restream, for viewers
     mem_limit: 512m
 
   # Detections broker. Port 1883 is deliberately not published to the host.
@@ -77,7 +77,7 @@ services:
       - ${ENGINE_CACHE_DIR:-./engine-cache}:/var/cache/detector
       - ${DATA_DIR:-./data}:/data
     ports:
-      - "${PUBLISH_ADDR:-127.0.0.1}:9090:9090"   # /healthz, /metrics, detections SSE
+      - "${PUBLISH_ADDR:-127.0.0.1}:${DETECTOR_PORT:-9090}:9090"   # /healthz, /metrics, detections SSE
     # 5 GiB of memory plus a 5 GiB swap ceiling (memswap_limit is memory +
     # swap). oom_score_adj 300 makes the kernel MORE likely to pick this
     # container under memory pressure: the detector is the biggest, restartable
@@ -108,7 +108,7 @@ services:
     volumes:
       - ${DATA_DIR:-./data}:/data
     ports:
-      - "${PUBLISH_ADDR:-127.0.0.1}:9093:9093"   # event feed, history, /metrics (no auth)
+      - "${PUBLISH_ADDR:-127.0.0.1}:${NOTIFIER_PORT:-9093}:9093"   # event feed, history, /metrics (no auth)
     mem_limit: 512m
 
 networks:

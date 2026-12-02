@@ -1,0 +1,22 @@
+# go2rtc config for the no-camera quickstart (deploy/README.md). Instead of a
+# camera, the relay loops a local H.264 file and serves it at the same address
+# the detector always reads: rtsp://go2rtc:8554/camera
+api:
+  listen: ":1984"
+
+rtsp:
+  listen: ":8554"
+
+ffmpeg:
+  # -re plays the file at its native frame rate; -stream_loop -1 repeats it.
+  file: "-re -stream_loop -1 -i {input}"
+
+streams:
+  camera:
+    # video=copy: no transcoding, and no audio track is offered.
+    - "ffmpeg:/media/sample.mp4#video=copy"
+
+log:
+  level: info
+  format: text
+  output: stdout

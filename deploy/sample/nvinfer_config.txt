@@ -1,0 +1,28 @@
+# nvinfer config for the no-camera quickstart (deploy/README.md): a stock
+# YOLO26n COCO export at 640x640, 80 classes. compose.sample.yaml mounts this
+# file over /app/nvinfer_config.txt and labels.txt over /app/labels.txt.
+# For your own model, edit ../../detector/nvinfer_config.txt instead.
+[property]
+gpu-id=0
+net-scale-factor=0.0039215697906911373
+model-engine-file=/app/model.engine
+labelfile-path=/app/labels.txt
+batch-size=1
+infer-dims=3;640;640
+model-color-format=0
+network-mode=2
+num-detected-classes=80
+gie-unique-id=1
+process-mode=1
+network-type=0
+cluster-mode=4
+maintain-aspect-ratio=1
+symmetric-padding=1
+interval=0
+custom-lib-path=/app/lib/libnvdsparsebbox_yolo26.so
+parse-bbox-func-name=NvDsInferParseYolo26
+force-implicit-batch-dim=0
+
+[class-attrs-all]
+pre-cluster-threshold=0.45
+topk=300

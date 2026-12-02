@@ -48,6 +48,12 @@ docker buildx build -f Dockerfile.jp721 --platform linux/arm64 \
 `--target build` stops after compiling `Detector`, `DetectorReplay` and the
 bbox parser (`Sources/CNvdsParser`).
 
+`docker buildx` is a separate plugin, and Ubuntu's `docker.io` package (what
+a JetPack 7.2.1 board typically has) does not include it. Without it, build
+through Compose instead, which needs no plugin: `cd ../deploy && docker
+compose build detector`. The compile step takes about 14 minutes on an Orin
+Nano with `--build-arg BUILD_JOBS=2` (the default is 8 jobs).
+
 ## Bring your own model
 
 The repository ships no weights.
@@ -55,6 +61,11 @@ The repository ships no weights.
 1. Export a YOLO26-style end-to-end (NMS-free) ONNX model. Its output must be
    `[1, 300, 6]`, laid out as `x1, y1, x2, y2, confidence, class_id` in input
    pixels.
+   With Ultralytics: `yolo export model=<weights>.pt format=onnx
+   end2end=True`. Without `end2end=True` the export can come out as
+   `[1, 84, 8400]`, which the parser rejects.
+   [`deploy/README.md`](../deploy/README.md#setup) has the full commands and
+   a way to try a stock model without editing the files below.
 2. Edit `labels.txt`: one class name per line, in the model's class-id order.
    The order must match the model, or every label will be wrong. Keep
    `covered_motorcycle` at id 0, `uncovered_motorcycle` at id 1 and `person`
