@@ -245,6 +245,10 @@ The zone file (`swift-edge-vision.zone-spec/v1`, parsed by
 two things: zone polygons, and calibration landmarks the detector uses to
 prove the camera has not moved since the polygons were drawn.
 
+The steps below need `ffmpeg`, `python3`, `curl` and `jq` on the machine where
+you run them. A stock JetPack install may lack `ffmpeg`:
+`sudo apt install ffmpeg jq`.
+
 1. **Grab a reference frame** from the relay, at the camera's full
    resolution (the `frame_size` in the file, 1920×1080 in the example):
 
