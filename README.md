@@ -106,23 +106,64 @@ That is one workload, one stream and one graph, measured in April. It has not
 been re-run on JetPack 7.2.1 / DeepStream 9.1. The full write-up is in
 [The hard part of Swift on Jetson was not Swift](https://mihaichiorean.com/blog/hard-part-of-swift-on-jetson/).
 
+## Requirements
+
+| | Needed | Tested with |
+|---|---|---|
+| Board | Jetson Orin (compute capability 8.7) | Jetson Orin Nano 8 GB |
+| OS | JetPack 7.2.1 (L4T r39.2.1), which is Ubuntu 24.04 | L4T R39.2.1, kernel 6.8.12-tegra |
+| Docker | Docker Engine with BuildKit, plus the Compose v2 plugin | Docker 29.1.3, Compose 2.40.3 |
+| GPU in containers | NVIDIA Container Toolkit with a CDI spec | 1.19.1, `nvidia-ctk cdi list` shows `nvidia.com/gpu=all` |
+| Disk | About 30 GB free where Docker keeps its data | Base image: 6.4 GB to download, 16.6 GB unpacked. The build adds about 7 GB of build cache. |
+| Memory | The image build peaked under 1 GB with `BUILD_JOBS=2`. The TensorRT engine build needs more than 1.6 GB free. | See [`deploy/README.md`](deploy/README.md#what-it-costs) |
+| Network | Anonymous pulls from `nvcr.io` and Docker Hub, downloads from `download.swift.org` and GitHub | |
+| Input | An RTSP camera (H.264), or the sample video for a first run | |
+| Model | Your own YOLO26-style end-to-end ONNX. No weights are shipped. | Stock `yolo26n` export, see below |
+
+Older JetPack releases are not supported by this Dockerfile. The April 2026
+tag targets JetPack 6.
+
 ## Quick start
 
-See [`deploy/README.md`](deploy/README.md). In short:
+[`deploy/README.md`](deploy/README.md) is the full walkthrough, with the
+expected output of each step. In short:
 
-1. Use a Jetson Orin on JetPack 7.2.1 with Docker and the NVIDIA container
-   toolkit.
-2. Copy `deploy/.env.example` to `deploy/.env` and set `RTSP_URL` to your
-   camera stream, for example `rtsp://camera.example:554/stream1`. No camera
-   URL is hardcoded anywhere.
+1. Clone this repository on the Jetson (`sudo apt install git` if it is
+   missing) and `cd deploy`.
+2. Copy `.env.example` to `.env`. For a real camera, set `RTSP_URL` to its
+   stream, for example `rtsp://camera.example:554/stream1`. No camera URL is
+   hardcoded anywhere. Without a camera, leave the placeholder and follow
+   [Try it without a camera](deploy/README.md#try-it-without-a-camera).
 3. Bring your own model. You need a YOLO26-style end-to-end ONNX: one output
    tensor of shape `[1, 300, 6]` (`x1, y1, x2, y2, confidence, class_id`), with
-   classes matching [`detector/labels.txt`](detector/labels.txt). The TensorRT
-   engine is built on the device, inside the detector image, with the
-   TensorRT version that will load it.
-4. Run `cd deploy && docker compose up -d` (or
-   `docker compose -f deploy/compose.yaml up -d` from the repository root).
-   Then check `/healthz` and the SSE stream on the detector's port.
+   classes matching [`detector/labels.txt`](detector/labels.txt). With
+   Ultralytics that is `yolo export model=<weights>.pt format=onnx
+   end2end=True`; the flag matters, see
+   [the model step](deploy/README.md#setup). The TensorRT engine is built on
+   the device, inside the detector image, with the TensorRT version that will
+   load it.
+4. Run `docker compose build`, then build the engine once with
+   `docker compose run --rm --no-deps detector /app/build-engine.sh`, then
+   `docker compose up -d`.
+
+### What you should see
+
+```sh
+curl -s localhost:9090/healthz
+curl -s localhost:9090/metrics | grep ^deepstream_fps
+curl -sN localhost:9090/api/detections/stream
+```
+
+- `/healthz` returns JSON with `"status": "ready"` once frames flow and the
+  camera view matches the zone file. With the example zone file it says
+  `"degraded"`, because the synthetic landmarks cannot match a real scene;
+  detections still flow.
+- `deepstream_fps{stream="camera1"}` sits near the camera's frame rate.
+- The detections stream prints one `data: {...}` line per frame, with a
+  `detections` array.
+
+If the detector container shows `Restarting (78)` in `docker compose ps`, the
+TensorRT engine has not been built yet; `docker compose logs detector` says so.
 
 ## Status
 
@@ -166,13 +207,23 @@ October 2026 the detector runs on stock JetPack.
 |------|----------|
 | [`detector/`](detector/) | Swift package: the `Detector` and `DetectorReplay` executables, the `DetectorCore` library, the `CGStreamer` C shims, the YOLO26 bbox parser, and the image Dockerfile |
 | [`notifier/`](notifier/) | Go service that consumes detection frames and decides alerts |
-| [`deploy/`](deploy/) | Docker Compose for the relay, broker, detector and notifier, plus `.env.example` |
+| [`deploy/`](deploy/) | Docker Compose for the relay, broker, detector and notifier, plus `.env.example` and a no-camera sample overlay |
 | [`docs/`](docs/) | [Architecture](docs/architecture.md) and [Swift tour](docs/swift-tour.md) |
 
 ## Earlier version
 
 The April 2026 proof of concept (JetPack 6, DeepStream 7.1, cross-compiled
 Swift) is tagged [`april-2026`](https://github.com/mihai-chiorean/deepstream-swift-detector/tree/april-2026).
+
+## Getting help
+
+Open an issue at
+<https://github.com/mihai-chiorean/deepstream-swift-detector/issues>. Please
+include the board, the output of `cat /etc/nv_tegra_release`,
+`docker version` and `docker compose version`, the step that failed, and the
+relevant log: `docker compose logs detector`, `deploy/engine-cache/detector.log`
+or the newest `deploy/engine-cache/engine-build-*.log`. Remove camera URLs and
+ntfy topics first.
 
 ## License
 
